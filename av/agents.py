@@ -143,6 +143,7 @@ class WaypointFollowerAgent(Agent):
         self._front = bb.location.x + bb.extent.x
         self._light_stop = False
         self._prev_line = None
+        self._yellow_choice = None        # (light id, stop?) decided at the start of a yellow
         self.red_light_violations = 0     # evaluation only: entered a junction on red
 
     # --- planning ---------------------------------------------------
@@ -220,13 +221,22 @@ class WaypointFollowerAgent(Agent):
         self._light_stop = False
         hit = self._light_ahead(max(40.0, speed ** 2 / (2 * self.b_light) + 15.0))
         if hit is None:
+            self._yellow_choice = None
             return math.inf
         d, tl = hit
         gap = d - self._front - 1.0                  # front bumper 1 m before the stop line
         state = tl.get_state()
         stop = state == carla.TrafficLightState.Red
-        if state == carla.TrafficLightState.Yellow:  # stop if that is still comfortable
-            stop = gap > 0 and speed ** 2 / (2 * gap) < self.yellow_decel
+        if state == carla.TrafficLightState.Yellow:
+            # decide once per yellow phase and keep to it: stop if that is still comfortable.
+            # (Re-deciding every tick flipped a car that had started braking to "go" close to
+            # the line, when the remaining deceleration crept above yellow_decel, and it then
+            # crossed just after the light turned red.)
+            if self._yellow_choice is None or self._yellow_choice[0] != tl.id:
+                self._yellow_choice = (tl.id, gap > 0 and speed ** 2 / (2 * gap) < self.yellow_decel)
+            stop = self._yellow_choice[1]
+        else:
+            self._yellow_choice = None
         if not stop:
             return math.inf
         self._light_stop = True
@@ -698,6 +708,59 @@ class LidarTrackingAgent(SafeWaypointAgent):
         pipe.m, pipe.est = m, est
         return m, est
 
+    def _lead_ground_truth(self, pts, M):
+        """Evaluation only: where the lead really is and whether the LiDAR can see it, so lost
+        ticks can be attributed (out of range / outside the FOV / occluded / missed)."""
+        out = {"lead_alive": 0}
+        if self.lead is None or not self.lead.is_alive:
+            return out
+        tf = self.lead.get_transform()
+        bb = self.lead.bounding_box
+        bb_local = np.array([bb.location.x, bb.location.y, bb.location.z])
+        c = tf.transform(carla.Location(*bb_local))     # transform() works in place: use a copy
+        s = M[:2, 3]
+        los = np.array([c.x - s[0], c.y - s[1]])
+        rng = float(np.hypot(*los))
+        yaw = math.atan2(M[1, 0], M[0, 0])
+        bearing = math.atan2(los[1], los[0]) - yaw
+        bearing = math.atan2(math.sin(bearing), math.cos(bearing))
+        deg = self.perception.degradation
+        out.update(lead_alive=1, lead_range=round(rng, 2), lead_bearing_deg=round(math.degrees(bearing), 1),
+                   lead_in_fov=int(deg.in_fov(rng, bearing)) if hasattr(deg, "in_fov") else 1)
+        # LiDAR points on the lead (inside its box, slightly enlarged)
+        n_pts = 0
+        if pts is not None and len(pts):
+            w = pts[:, :3] @ M[:3, :3].T + M[:3, 3]
+            inv = np.array(tf.get_inverse_matrix())
+            loc = w @ inv[:3, :3].T + inv[:3, 3] - bb_local
+            e = np.array([bb.extent.x, bb.extent.y, bb.extent.z]) + 0.2
+            inside = np.all(np.abs(loc) <= e, axis=1) & (loc[:, 2] > 0.2 - bb.extent.z)   # not the road
+            n_pts = int(np.sum(inside))
+        out["lead_points"] = n_pts
+        # another vehicle's box across the line of sight (sensor -> lead centre)
+        occluder = 0
+        u = los / max(rng, 1e-6)
+        samples = s[None] + np.outer(np.arange(1.0, max(rng - 2.5, 1.0), 0.5), u)
+        for a in self.env.world.get_actors().filter("vehicle.*"):
+            if a.id in (self.lead.id, self.vehicle.id):
+                continue
+            al = a.get_location()
+            d = np.array([al.x - s[0], al.y - s[1]])
+            along = float(d @ u)
+            if along < 0 or along > rng or abs(d[0] * u[1] - d[1] * u[0]) > 6.0:
+                continue
+            atf, abb = a.get_transform(), a.bounding_box
+            ac = atf.transform(carla.Location(abb.location.x, abb.location.y, abb.location.z))
+            ay = math.radians(atf.rotation.yaw)
+            rel = samples - np.array([ac.x, ac.y])
+            lx = rel[:, 0] * math.cos(ay) + rel[:, 1] * math.sin(ay)
+            ly = -rel[:, 0] * math.sin(ay) + rel[:, 1] * math.cos(ay)
+            if np.any((np.abs(lx) <= abb.extent.x) & (np.abs(ly) <= abb.extent.y)):
+                occluder = a.id
+                break
+        out["lead_occluder"] = occluder
+        return out
+
     def _pipeline_log(self, pipe, obs, M, extra):
         if pipe.logger is None:
             return
@@ -722,6 +785,8 @@ class LidarTrackingAgent(SafeWaypointAgent):
         # 3. logs
         dec = self.safety_decision
         extra = {"ego_aeb": int(bool(dec and dec.emergency)), "ego_red_light": int(self._red_light())}
+        if self.log_enabled:
+            extra.update(self._lead_ground_truth(pts, M))
         for pipe in self.pipelines:
             self._pipeline_log(pipe, obs, M, extra)
         if self.safety_logger is not None:

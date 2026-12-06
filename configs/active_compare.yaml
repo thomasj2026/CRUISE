@@ -1,0 +1,90 @@
+# Baseline vs. active control experiment (scripts/run_experiment.sh runs the seeds x conditions).
+#
+#   python run.py --config configs/active_compare.yaml --set agent.type=lidar_tracking   # baseline
+#   python run.py --config configs/active_compare.yaml --set agent.type=lidar_active     # proposed
+#   ... --set weather=fog --set seed=7 --set agent.params.seed=7
+#
+# Both agents cruise at 20 km/h; the active controller may choose 0-30 km/h (Town03's limit),
+# so it has room to close in or hang back. The lead drives at 25 +- 6 km/h, faster on average
+# than the cruise speed, and only waits once it is 40-50 m ahead, so a passive ego loses it.
+# controller.max_speed_kmh is ignored by lidar_tracking.
+carla:
+  host: localhost
+  port: 2000
+  timeout: 120.0
+  town: Town03_Opt
+  sync: true
+  fixed_delta_seconds: 0.05
+  render: true
+  follow_spectator: false
+seed: 42
+weather: ClearNoon
+ego:
+  blueprint: vehicle.tesla.model3
+  spawn_point: null
+traffic:
+  vehicles: 20
+  tm_port: 8000
+sensors:
+- name: front_cam
+  type: rgb_camera
+  transform:
+    x: 1.5
+    z: 2.4
+  attributes:
+    image_size_x: 800
+    image_size_y: 600
+    fov: 90
+- name: lidar
+  type: lidar
+  transform:
+    x: 0.0
+    z: 2.5
+  attributes:
+    channels: 32
+    range: 50
+    points_per_second: 200000
+    rotation_frequency: 20
+    upper_fov: 10
+    lower_fov: -30
+- name: gnss
+  type: gnss
+  transform:
+    x: 0.0
+    z: 1.0
+- name: imu
+  type: imu
+  transform:
+    x: 0.0
+    z: 1.0
+- name: collision
+  type: collision
+- name: lane_invasion
+  type: lane_invasion
+agent:
+  type: lidar_tracking
+  params:
+    target_speed_kmh: 20
+    seed: 42
+    log_dir: runs/experiment
+    perception:
+      degradation:
+        level: none
+    tracker:
+      model: ctrv
+    lead_vehicle:
+      enabled: true
+      distance: 15
+      speed_kmh: 25
+      speed_amplitude_kmh: 6
+      speed_period: 20
+      max_gap: 40
+      wait_gap: 50
+      blueprint: vehicle.audi.a2
+    controller:
+      max_speed_kmh: 30
+display:
+  enabled: true
+  sensor: front_cam
+run:
+  max_steps: 3000
