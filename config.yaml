@@ -40,6 +40,10 @@ sensors:
       rotation_frequency: 20   # match 1 / fixed_delta_seconds for a full sweep per tick
       upper_fov: 10
       lower_fov: -30
+      # CARLA's own LiDAR noise model. CARLA already drops 45% of points at random by default
+      # (dropoff_general_rate 0.45); set it to 0.0 for a denser cloud.
+      # noise_stddev: 0.02          # per-point range noise, m
+      # dropoff_general_rate: 0.45  # fraction of points dropped at random (CARLA default)
 
   - name: gnss
     type: gnss
@@ -61,6 +65,49 @@ agent:
   type: waypoint_follower
   params:
     target_speed_kmh: 30
+
+# LiDAR target perception + Kalman filter (methodology steps 1-2). Use it with:
+#   python run.py --agent lidar_tracking
+# and optionally replace the agent block above with this one to change the settings
+# (every key is optional; the values shown are the defaults):
+#
+# agent:
+#   type: lidar_tracking
+#   params:
+#     target_speed_kmh: 30
+#     lead_vehicle: {enabled: true, distance: 20, speed_kmh: null, blueprint: vehicle.audi.a2}
+#     on_road_only: true            # drop detections that are not on a driving lane (HD map)
+#     log_dir: runs                 # writes runs/<timestamp>/perception.csv
+#     perception:
+#       detector:
+#         cell_size: 0.5            # BEV clustering grid, m
+#         min_points: 5             # fewer points than this -> no detection
+#         reference: rear           # rear (rear-face centre) | center | bbox | centroid
+#       degradation:                # simulated sensing limits, on top of CARLA's LiDAR model
+#         fov_deg: 360              # e.g. 120 for a forward-facing sensor
+#         max_range: null           # m
+#         dropout_prob: 0.0         # chance a detection is lost each tick
+#         position_std: 0.0         # extra Gaussian noise on the measured position, m
+#       association:
+#         gate: 2.5                 # m; acquisition corridor; once tracking, a Mahalanobis gate on the
+#                                   # tracker's predicted covariance (chi2_gate, min_gate..max_gate m)
+#         lost_timeout: 3.0         # s without a measurement before re-acquiring a target
+#     tracker:
+#       model: ctrv                 # ctrv: turn-rate EKF [x, y, speed, heading, turn rate]
+#                                   # cv:   constant-velocity KF [x, y, vx, vy]
+#       accel_std: 2.0              # m/s^2 continuous white-noise accel. (cv: all unmodelled accel.)
+#       yaw_accel_std: 0.3          # rad/s^2, ctrv only: how fast the turn rate can change
+#       init_heading_std: 0.5       # rad, ctrv only: heading prior (lane direction from the map)
+#       sigma_radial: 0.15          # m, measurement std along the line of sight (measured in CARLA)
+#       sigma_bearing: 0.025        # rad, measurement std across it (x range)
+#       # R: [[0.01, 0], [0, 0.04]] # fixed world-frame R instead (from characterize_perception.py)
+#       # extra_position_std: defaults to perception.degradation.position_std
+#       init_velocity: ego          # ego | zero: velocity prior when a track starts
+#       init_velocity_std: 5.0      # m/s (cv); ctrv uses init_speed_std
+#       gate_prob: 0.999            # chi-square gate on the innovation (0.95 | 0.99 | 0.999 | null)
+#       max_rejections: 5           # gated-out measurements in a row before the track restarts
+#     shadow_trackers:              # extra trackers run on the same sweeps, for comparisons;
+#       - model: cv                 # each logs to perception_<model>.csv next to perception.csv
 
 display:
   enabled: true

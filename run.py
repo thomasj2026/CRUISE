@@ -71,12 +71,14 @@ def main():
                     elif s.type == "lane_invasion":
                         stats["lane invasions"] += len(obs["sensors"][name])
 
-                if display and not display.render(obs, env.ego.get_control(), agent.info, stats):
+                if display and not display.render(obs, env.ego.get_control(), agent.info, stats,
+                                              getattr(agent, "bev_marks", None)):
                     break
                 step += 1
         except KeyboardInterrupt:
             pass
         finally:
+            agent.close()
             if display:
                 display.close()
             print(f"[run] finished after {step} steps: {stats}")

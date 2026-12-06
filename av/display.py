@@ -41,8 +41,12 @@ class Display:
         self.font = pygame.font.SysFont("monospace", 16)
         self.screen = None
 
-    def render(self, obs, control, info=None, stats=None):
-        """Draw a frame. Returns False when the user wants to quit."""
+    def render(self, obs, control, info=None, stats=None, marks=None):
+        """Draw a frame. Returns False when the user wants to quit.
+
+        marks: optional [(x, y, (r, g, b), radius_px[, radius_m]), ...] in the LiDAR sensor frame,
+        drawn as circles on the LiDAR bird's-eye view; radius_m adds a circle of that radius in metres.
+        """
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 return False
@@ -56,6 +60,13 @@ class Display:
         if self.screen is None or self.screen.get_size() != (w, h):
             self.screen = pygame.display.set_mode((w, h))
         self.screen.blit(pygame.surfarray.make_surface(img.swapaxes(0, 1)), (0, 0))
+        if marks and self.sensor_type == "lidar":
+            scale = (w / 2) / self.lidar_range
+            for x, y, color, radius, *metric in marks:
+                c = (int(w / 2 + y * scale), int(h / 2 - x * scale))
+                pygame.draw.circle(self.screen, color, c, radius, 2)
+                if metric and metric[0] * scale > radius:
+                    pygame.draw.circle(self.screen, color, c, int(metric[0] * scale), 1)
 
         lines = [
             f"frame {obs['frame']}   t={obs['timestamp']:.1f}s",
