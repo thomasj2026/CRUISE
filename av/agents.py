@@ -13,6 +13,7 @@ import carla
 
 from .evaluation import PerceptionLogger, SafetyLogger, actor_center, actor_reference
 from .perception import LidarTargetPerception, LidarVehicleDetector, transform_points
+from .control import ActivePerceptionController
 from .safety import SafetyLayer
 from .tracking import make_tracker
 from .sensors import make_transform
@@ -246,10 +247,11 @@ class WaypointFollowerAgent(Agent):
 
         self.info = {}
         v_limit, emergency = self._speed_limit(obs)
+        cruise = self._cruise_speed(obs)
         if self.traffic_lights == "lookahead":
-            target_speed = min(self.target_speed, self._light_limit(speed))
+            target_speed = min(cruise, self._light_limit(speed))
         else:
-            target_speed = 0.0 if self._red_light() else self.target_speed
+            target_speed = 0.0 if self._red_light() else cruise
         self.ran_red = self._check_violation()
         target_speed = min(target_speed, v_limit)
         if target_speed < 0.5:
@@ -267,6 +269,11 @@ class WaypointFollowerAgent(Agent):
     def _speed_limit(self, obs):
         """(speed limit m/s, emergency brake) from a safety layer; none in the plain follower."""
         return math.inf, False
+
+    def _cruise_speed(self, obs):
+        """Desired speed before traffic-light and safety limits: the fixed cruise speed here,
+        chosen by the active controller in LidarActiveAgent."""
+        return self.target_speed
 
 
 @register_agent("lidar_aeb")
@@ -696,7 +703,8 @@ class LidarTrackingAgent(SafeWaypointAgent):
             lead_ran = int(bool(self.lead_driver is not None and getattr(self.lead_driver, "ran_red", False)))
             self.safety_logger.log(self.step_count, obs, dec, self.target_speed, len(self.safety.objects.tracks),
                                    red_light=self._red_light(), tracks=self.safety.objects.tracks,
-                                   extra={"ego_ran_red": int(self.ran_red), "lead_ran_red": lead_ran})
+                                   extra={"ego_ran_red": int(self.ran_red), "lead_ran_red": lead_ran,
+                                          **getattr(self, "ctrl_log", {})})
         self.step_count += 1
         info = dict(self.info)
         m, est = self.measurement, self.estimate
@@ -751,3 +759,76 @@ class LidarTrackingAgent(SafeWaypointAgent):
                 pipe.logger.close()
                 print(f"[lidar_tracking] wrote {pipe.logger.rows} rows to {pipe.logger.path}")
                 pipe.logger = None
+
+
+@register_agent("lidar_active")
+class LidarActiveAgent(LidarTrackingAgent):
+    """
+    Methodology step 3: the proposed agent. Identical to lidar_tracking (same perception,
+    tracker, safety layer, traffic lights, lead vehicle and logs) except for the cruise speed,
+    which av.control.ActivePerceptionController chooses each tick to keep the target's predicted
+    tracking uncertainty low, trading it against progress and comfort. The traffic-light limit
+    and the safety layer still cap the chosen speed, exactly as for the baseline.
+
+    controller:  ActivePerceptionController params (horizon, dt, meas_per_step, accels, w_speed,
+                 w_accel, command_lead, detect_r50, detect_width, detect_pmax) plus
+                 max_speed_kmh   cap for the planned speed (default 1.25 x target_speed_kmh,
+                                 never above the road's speed limit)
+                 max_stale       s without a measurement after which the track is not trusted
+                                 for planning and the ego cruises (default 1.0)
+                 enabled         false = log the plan but drive the cruise speed (debugging)
+    """
+
+    def __init__(self, controller=None, **kwargs):
+        super().__init__(**kwargs)
+        c = dict(controller or {})
+        self.ctrl_enabled = bool(c.pop("enabled", True))
+        self.max_speed_kmh = c.pop("max_speed_kmh", None)
+        self.max_stale = float(c.pop("max_stale", 1.0))
+        self.ctrl_params = c
+        self.ctrl_log = {}
+        self.plan = None
+
+    def setup(self, env):
+        super().setup(env)
+        # range (sensor to the target's reference point, its rear face) -> bumper gap
+        front_from_sensor = self.safety.front_offset - float(self.mount_matrix[0, 3])
+        self.controller = ActivePerceptionController(
+            gap_fn=lambda r, v_obj: self.safety._v_for_gap(r - front_from_sensor, v_obj),
+            **self.ctrl_params)
+
+    def _v_max(self):
+        v = (self.max_speed_kmh / 3.6) if self.max_speed_kmh is not None else 1.25 * self.target_speed
+        limit = self.vehicle.get_speed_limit()       # km/h, from the map
+        if limit and limit > 0:
+            v = min(v, limit / 3.6)
+        return max(v, self.target_speed)
+
+    def _cruise_speed(self, obs):
+        est = self.estimate
+        self.plan, self.ctrl_log = None, {"ctrl_mode": "cruise", "ctrl_v_cmd": self.target_speed}
+        if est is None or est.time_since_update > self.max_stale:
+            return self.target_speed
+        M = self._sensor_to_world(obs)
+        sensor_xy = M[:2, 3]
+        rel = est.position - sensor_xy
+        fwd = M[:2, 0]
+        if float(rel @ fwd) < 0:                     # target behind the sensor: nothing to do
+            return self.target_speed
+        route = list(self.route)[:60]
+        if len(route) < 2:
+            return self.target_speed
+        path_xy = np.array([[w.transform.location.x, w.transform.location.y] for w in route])
+        deg = self.perception.degradation
+        t0 = time.perf_counter()
+        plan = self.controller.plan(est, self.tracker.R_for, self.tracker.accel_std, sensor_xy,
+                                    obs["ego"]["speed"], path_xy, v_ref=self.target_speed,
+                                    v_max=self._v_max(), p_detect_extra=deg.detection_probability)
+        self.plan = plan
+        self.ctrl_log = {"ctrl_mode": "active" if self.ctrl_enabled else "shadow",
+                         "ctrl_v_cmd": plan.v_cmd, "ctrl_accel": plan.accel,
+                         "ctrl_pred_trace": plan.mean_trace, "ctrl_range_end": plan.range_end,
+                         "ctrl_ms": round(1000 * (time.perf_counter() - t0), 2)}
+        self.info["active"] = (f"{plan.v_cmd * 3.6:.0f} km/h  a {plan.accel:+.1f}  "
+                               f"pred tr(P) {plan.mean_trace:.2f} m2  r_end {plan.range_end:.0f} m")
+        return plan.v_cmd if self.ctrl_enabled else self.target_speed

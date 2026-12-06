@@ -84,6 +84,7 @@ SAFETY_FIELDS = [
     "step", "t", "ego_x", "ego_y", "ego_speed", "v_target", "v_allow", "reason", "emergency",
     "committed", "yielding_to", "obstacle_gap", "obstacle_speed", "n_tracks", "n_conflicts",
     "red_light", "collisions", "ego_ran_red", "lead_ran_red",
+    "ctrl_mode", "ctrl_v_cmd", "ctrl_accel", "ctrl_pred_trace", "ctrl_range_end", "ctrl_ms",
     "conflict_x", "conflict_y", "conflict_obj_x", "conflict_obj_y", "conflict_obj_vx", "conflict_obj_vy",
     "conflict_s", "conflict_t_ego", "conflict_t_obj",
     # evaluation-only ground truth

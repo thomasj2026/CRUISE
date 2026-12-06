@@ -111,10 +111,30 @@ Each run writes `safety.csv`. `scripts/safety_report.py` summarizes it: what lim
 yields, emergency brakes, collisions, and ground-truth gap and time to collision. The ground
 truth there is for evaluation only.
 
-### 4. Uncertainty-Aware Control *(in progress)*
-A longitudinal feedback controller selects ego speed adjustments from the estimate `x̂_t` and
-its uncertainty, such as `trace(P_pos)` and the time since the last update. The safety layer
-limits it. Constrained trajectory adjustments are a possible extension.
+### 4. Uncertainty-Aware Control (`av/control.py`, agent `lidar_active`)
+The proposed agent is the baseline with one change: the cruise speed is chosen each tick by an
+active-perception planner instead of being fixed. Traffic lights and the safety layer still cap
+the chosen speed, exactly as for the baseline.
+
+The planner is a short receding-horizon search. It tries 11 constant accelerations
+(−3 … +2 m/s²) over a 3 s horizon. For each one it:
+
+1. moves the ego along its planned route and the target along its estimated velocity, which
+   gives the range r(t);
+2. propagates the expected tracking covariance with a constant-velocity Kalman surrogate:
+   the tracker's own process noise, then the expected update
+   `P ← P − p_d(r) · P Hᵀ (H P Hᵀ + R(r))⁻¹ H P`. Here `R(r)` is the tracker's range-dependent
+   measurement noise, including any injected noise. `p_d(r) = 1 / (1 + exp((r − 25)/4))` is
+   the detection probability fitted to the lead-vehicle logs, times the degradation's dropout;
+3. scores the candidate with
+   `J = mean trace(P_pos) + w_speed · mean((v − v_cruise)/v_cruise)² + w_accel · a²
+   + w_gap · mean(max(v − v_safe(r), 0)²)`. The last term keeps the plan outside the safety
+   layer's following distance.
+
+The agent commands the speed the best candidate reaches after 0.5 s. With no fresh track
+(no measurement in the last second), it cruises like the baseline. The planner needs no
+measurement values or ground truth, only the estimate `(x̂, P)` and the ego's route. It takes
+about 10 ms per tick. Its choices go to the `ctrl_*` columns of `safety.csv`.
 
 ### 5. Evaluation (`av/evaluation.py`)
 Every tick, the measurement and the estimate are logged against CARLA ground truth.
@@ -189,6 +209,20 @@ python scripts/replay_tracker.py runs/tracking/<timestamp>/perception.csv --ok-o
     --config '{"model": "ctrv"}' --config '{"model": "cv"}'     # filter configs on logged measurements
 ```
 
+**Baseline vs. active control** (same seed, same scenario; the lead vehicle's gaps are set so
+that it can pull away from the ego):
+
+```bash
+python run.py --config configs/tracking_town03.yaml --set "agent.params.shadow_trackers=[]"
+python run.py --config configs/tracking_town03.yaml --set "agent.params.shadow_trackers=[]" \
+    --set agent.type=lidar_active --set agent.params.log_dir=runs/active
+python scripts/compare_runs.py baseline=runs/tracking/<stamp> active=runs/active/<stamp>
+```
+
+`compare_runs.py` pools runs that share a label, such as several seeds. It reports lead-tracking
+availability, RMSE, trace(P), NEES, range, collisions, red lights run, emergency brakes, TTC,
+distance, speed, and RMS acceleration and jerk.
+
 **Visualization:** set `display.sensor: lidar` to see detections (yellow), the measurement
 (green), the estimate with its 2σ circle (cyan) and the true target (red) in a bird's-eye view.
 Press ESC to stop. Actors are cleaned up and server settings restored on exit.
@@ -204,8 +238,9 @@ CRUISE/
 └── av/
     ├── env.py           # CARLA connection, sync mode, spawning, reset/step/close
     ├── sensors.py       # sensor registry + converters (raw CARLA data → numpy)
-    ├── agents.py        # agents: idle, autopilot, waypoint_follower, lidar_aeb, safe_waypoint, lidar_tracking
+    ├── agents.py        # agents: idle, autopilot, waypoint_follower, lidar_aeb, safe_waypoint, lidar_tracking, lidar_active
     ├── safety.py        # safety layer: path obstacles, following distance, yielding, caution
+    ├── control.py       # active perception controller (expected-covariance speed planner)
     ├── perception.py    # LiDAR detection, sensing degradation, target association
     ├── tracking.py      # CTRV EKF and CV KF
     ├── evaluation.py    # ground-truth logging (evaluation only)
