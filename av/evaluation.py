@@ -11,7 +11,8 @@ status column (why the target was or wasn't measured this tick):
   wrong_target       measured, but the measurement is far from the true target
   out_of_range       true target beyond the (simulated) sensor range
   out_of_fov         true target outside the simulated field of view
-  dropout            the detector found it, but the simulated dropout removed it
+  outage             the detector found it, but a simulated burst outage removed every detection
+  dropout            the detector found it, but the simulated (range-dependent) dropout removed it
   filtered           the detector found it, but the detection filter (e.g. on-road check) removed it
   missed_association the detector found it and it survived degradation, but was not associated
   not_detected       in range and FOV but no detection near it (occluded / too few points)
@@ -191,7 +192,7 @@ class PerceptionLogger:
         if not near:
             return "not_detected"
         if not any(d.measured is not None for d in near):
-            return "dropout"
+            return "outage" if getattr(deg, "in_burst", False) else "dropout"
         if not any(any(d is k for k in meas.detections) for d in near):
             return "filtered"
         return "missed_association"

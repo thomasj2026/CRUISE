@@ -202,6 +202,14 @@ class LidarAEBAgent(WaypointFollowerAgent):
         return control
 
 
+def _deep_merge(base, override):
+    """Copy of dict `base` with `override` merged in recursively."""
+    out = dict(base)
+    for k, v in override.items():
+        out[k] = _deep_merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
 class _Pipeline:
     """One perception association + tracker + logger chain of the lidar_tracking agent."""
     def __init__(self, perception, tracker, logger):
@@ -290,9 +298,11 @@ class LidarTrackingAgent(LidarAEBAgent):
     - Set display.sensor to the LiDAR to see detections (yellow), the measurement (green), the
       estimate with its 2-sigma position uncertainty (cyan) and the true target (red).
     - shadow_trackers: optional list of further tracker configs (e.g. [{model: cv}]). Each runs
-      its own association + filter on the same LiDAR sweeps and logs to perception_<model>.csv,
-      so trackers are compared in one identical scenario. Only the main tracker drives the
-      HUD and self.estimate.
+      its own degradation + association + filter on the same LiDAR sweeps and logs to
+      perception_<name or model>.csv, so configurations are compared in one identical scenario.
+      An entry may also carry `perception` (merged over the main perception params, e.g.
+      {degradation: {level: high}}) and `name`. Only the main pipeline drives the HUD and
+      self.estimate.
     """
 
     def __init__(self, perception=None, tracker=None, lead_vehicle=None, on_road_only=True,
@@ -324,14 +334,17 @@ class LidarTrackingAgent(LidarAEBAgent):
         stamp = time.strftime("%Y%m%d-%H%M%S")
         names = set()
         for i, tparams in enumerate([self.tracker_params] + self.shadow_params):
-            perception = LidarTargetPerception.from_params(
-                self.perception_params, mount_height=mount.get("z", 0.0), seed=env.cfg.get("seed"))
             tp = dict(tparams)
+            label = tp.pop("name", None)
+            perception_params = _deep_merge(self.perception_params, tp.pop("perception", None) or {})
+            perception = LidarTargetPerception.from_params(
+                perception_params, mount_height=mount.get("z", 0.0), seed=env.cfg.get("seed"))
             tp.pop("init_velocity", None)
             tp.setdefault("model", "ctrv")
-            tp.setdefault("extra_position_std", perception.degradation.position_std)
+            # the filter must know about injected noise (none at the default level)
+            tp.setdefault("extra_cov", perception.degradation.covariance)
             tracker = make_tracker(tp)
-            name = "perception.csv" if i == 0 else f"perception_{tracker.model}.csv"
+            name = "perception.csv" if i == 0 else f"perception_{label or tracker.model}.csv"
             if name in names:
                 name = name.replace(".csv", f"_{i}.csv")
             names.add(name)

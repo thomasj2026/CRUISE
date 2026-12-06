@@ -2,9 +2,12 @@
 python run.py                              # uses config.yaml
 python run.py --agent autopilot --town Town05
 python run.py --config my_experiment.yaml --no-display
+python run.py --config configs/tracking_town03.yaml --set agent.params.perception.degradation.level=high
 """
 import argparse
 import random
+
+import yaml
 
 import numpy as np
 
@@ -21,7 +24,23 @@ def parse_args():
     p.add_argument("--town", help="override carla.town")
     p.add_argument("--steps", type=int, help="override run.max_steps")
     p.add_argument("--no-display", action="store_true")
+    p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                   help="override any config value by dotted path, e.g. seed=7 or "
+                        "agent.params.perception.degradation.level=high (VALUE is parsed as YAML)")
     return p.parse_args()
+
+
+def apply_override(cfg, item):
+    key, sep, value = item.partition("=")
+    if not sep or not key:
+        raise SystemExit(f"--set expects KEY=VALUE, got '{item}'")
+    *path, last = key.split(".")
+    node = cfg
+    for k in path:
+        node = node.setdefault(k, {})
+        if not isinstance(node, dict):
+            raise SystemExit(f"--set {key}: '{k}' is not a mapping")
+    node[last] = yaml.safe_load(value)
 
 
 def main():
@@ -35,6 +54,8 @@ def main():
         cfg.setdefault("run", {})["max_steps"] = args.steps
     if args.no_display:
         cfg.setdefault("display", {})["enabled"] = False
+    for item in args.set:
+        apply_override(cfg, item)
 
     if cfg.get("seed") is not None:
         random.seed(cfg["seed"])

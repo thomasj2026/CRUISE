@@ -321,17 +321,62 @@ class LidarVehicleDetector:
 # 2. Degradation (simulated sensing limits on top of CARLA's own LiDAR model)
 # ------------------------------------------------------------------
 class SensorDegradation:
-    """Limited field of view and range, random detection dropout and extra Gaussian position noise.
+    """Simulated sensing limits and noise, applied to detections on top of CARLA's own LiDAR.
 
-    Defaults leave detections untouched. All randomness comes from `seed` for repeatable trials.
+    Limits:      fov_deg, max_range (hard cut-offs).
+    Misses:      dropout_prob            independent chance a detection is lost each tick
+                 detect_range50, detect_width
+                                         range-dependent detection probability, a logistic
+                                         p(r) = 1 / (1 + exp((r - detect_range50) / detect_width));
+                                         detect_range50: 0 turns a preset's falloff off
+                 burst_rate, burst_duration
+                                         bursty outages (two-state Gilbert-Elliott channel): an
+                                         outage starts at burst_rate per second and lasts
+                                         burst_duration s on average; during it every detection
+                                         is lost (e.g. spray, glare, an occluding truck)
+    Noise:       position_std            isotropic Gaussian, m
+                 radial_std              along the line of sight, m
+                 bearing_std             across it, rad (so the noise grows with range)
+    level:       none | low | medium | high, a preset of the above (NOISE_LEVELS); any parameter
+                 given explicitly overrides the preset.
+
+    covariance(z, sensor_xy) is the covariance of the injected position noise for a measurement:
+    pass it to the tracker (extra_cov) so the filter knows about it. All randomness comes from
+    `seed` for repeatable trials. Defaults leave detections untouched.
     """
 
-    def __init__(self, fov_deg=360.0, max_range=None, dropout_prob=0.0, position_std=0.0, seed=None):
+    NOISE_LEVELS = {
+        "none":   {},
+        "low":    dict(radial_std=0.05, bearing_std=0.005, dropout_prob=0.05,
+                       burst_rate=0.05, burst_duration=0.5),
+        "medium": dict(radial_std=0.15, bearing_std=0.01, dropout_prob=0.15,
+                       burst_rate=0.1, burst_duration=1.0, detect_range50=25.0, detect_width=2.0),
+        "high":   dict(radial_std=0.3, bearing_std=0.02, dropout_prob=0.3,
+                       burst_rate=0.2, burst_duration=1.5, detect_range50=18.0, detect_width=2.0),
+    }
+
+    def __init__(self, fov_deg=360.0, max_range=None, dropout_prob=None, position_std=None, seed=None,
+                 radial_std=None, bearing_std=None, detect_range50=None, detect_width=None,
+                 burst_rate=None, burst_duration=None, level="none"):
+        if level not in self.NOISE_LEVELS:
+            raise ValueError(f"unknown degradation level '{level}'. Available: {sorted(self.NOISE_LEVELS)}")
+        preset = self.NOISE_LEVELS[level]
+        pick = lambda name, value, default: float(value if value is not None else preset.get(name, default))
+        self.level = level
         self.fov_deg = float(fov_deg)
         self.max_range = None if max_range is None else float(max_range)
-        self.dropout_prob = float(dropout_prob)
-        self.position_std = float(position_std)
+        self.dropout_prob = pick("dropout_prob", dropout_prob, 0.0)
+        self.position_std = pick("position_std", position_std, 0.0)
+        self.radial_std = pick("radial_std", radial_std, 0.0)
+        self.bearing_std = pick("bearing_std", bearing_std, 0.0)
+        r50 = detect_range50 if detect_range50 is not None else preset.get("detect_range50")
+        self.detect_range50 = None if (r50 is None or float(r50) <= 0) else float(r50)   # 0: off
+        self.detect_width = pick("detect_width", detect_width, 2.0)
+        self.burst_rate = pick("burst_rate", burst_rate, 0.0)
+        self.burst_duration = pick("burst_duration", burst_duration, 1.0)
         self.rng = np.random.default_rng(seed)
+        self.in_burst = False
+        self._t = None
 
     def visible(self, xy):
         """Is a sensor-frame point inside the simulated FOV and range?"""
@@ -342,14 +387,59 @@ class SensorDegradation:
             return False
         return True
 
-    def apply(self, detections):
+    def detection_probability(self, r):
+        """Probability that a detection at range r (m) survives dropout (outages not included)."""
+        p = 1.0 - self.dropout_prob
+        if self.detect_range50 is not None:
+            p *= 1.0 / (1.0 + math.exp((r - self.detect_range50) / max(self.detect_width, 1e-6)))
+        return p
+
+    def noise_std(self, r):
+        """(radial, tangential) std of the injected position noise at range r, m."""
+        return (math.hypot(self.position_std, self.radial_std),
+                math.hypot(self.position_std, r * self.bearing_std))
+
+    def covariance(self, z, sensor_xy):
+        """2x2 world-frame covariance of the injected noise for a measurement z seen from sensor_xy."""
+        los = np.asarray(z, dtype=float)[:2] - np.asarray(sensor_xy, dtype=float)[:2]
+        r = float(np.hypot(*los))
+        sr, st = self.noise_std(r)
+        if r < 1e-6:
+            return max(sr, st) ** 2 * np.eye(2)
+        u = los / r
+        rot = np.array([[u[0], -u[1]], [u[1], u[0]]])
+        return rot @ np.diag([sr ** 2, st ** 2]) @ rot.T
+
+    def _update_burst(self, t):
+        """Advance the outage channel to time t (continuous-time two-state Markov chain)."""
+        if self.burst_rate <= 0.0:
+            return
+        dt = 0.05 if (t is None or self._t is None) else max(0.0, t - self._t)
+        self._t = t
+        if self.in_burst:
+            if self.rng.random() < 1.0 - math.exp(-dt / max(self.burst_duration, 1e-6)):
+                self.in_burst = False
+        elif self.rng.random() < 1.0 - math.exp(-dt * self.burst_rate):
+            self.in_burst = True
+
+    def apply(self, detections, t=None):
+        self._update_burst(t)
         out = []
         for d in detections:
             if not self.visible(d.center):
                 continue
-            if self.dropout_prob > 0.0 and self.rng.random() < self.dropout_prob:
+            if self.in_burst:
                 continue
-            noise = self.rng.normal(0.0, self.position_std, 2) if self.position_std > 0 else np.zeros(2)
+            r = float(np.hypot(*d.center))
+            p = self.detection_probability(r)
+            if p < 1.0 and self.rng.random() >= p:
+                continue
+            sr, st = self.noise_std(r)
+            noise = np.zeros(2)
+            if sr > 0 or st > 0:
+                u = d.center / max(r, 1e-6)
+                n = self.rng.normal(0.0, 1.0, 2) * (sr, st)
+                noise = n[0] * u + n[1] * np.array([-u[1], u[0]])
             d.measured = d.center + noise
             out.append(d)
         return out
@@ -483,7 +573,7 @@ class LidarTargetPerception:
         raw = self.detector.detect(points)
         for d in raw:
             d.center_world = transform_points(M, d.center)
-        dets = self.degradation.apply(raw)
+        dets = self.degradation.apply(raw, t)
         for d in dets:
             d.world = transform_points(M, d.measured)
         if detection_filter is not None:

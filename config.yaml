@@ -84,10 +84,18 @@ agent:
 #         min_points: 5             # fewer points than this -> no detection
 #         reference: rear           # rear (rear-face centre) | center | bbox | centroid
 #       degradation:                # simulated sensing limits, on top of CARLA's LiDAR model
+#         level: none               # none | low | medium | high preset; explicit keys override it
 #         fov_deg: 360              # e.g. 120 for a forward-facing sensor
 #         max_range: null           # m
 #         dropout_prob: 0.0         # chance a detection is lost each tick
-#         position_std: 0.0         # extra Gaussian noise on the measured position, m
+#         detect_range50: null      # m, range where detection probability falls to 50% (0: off)
+#         detect_width: 2.0         # m, how sharply it falls
+#         burst_rate: 0.0           # outages per second (every detection lost during one)
+#         burst_duration: 1.0       # s, mean outage length
+#         radial_std: 0.0           # m, noise along the line of sight
+#         bearing_std: 0.0          # rad, noise across it (grows with range)
+#         position_std: 0.0         # m, isotropic noise
+#                                   # the tracker is told this noise automatically
 #       association:
 #         gate: 2.5                 # m; acquisition corridor; once tracking, a Mahalanobis gate on the
 #                                   # tracker's predicted covariance (chi2_gate, min_gate..max_gate m)
@@ -98,16 +106,28 @@ agent:
 #       accel_std: 2.0              # m/s^2 continuous white-noise accel. (cv: all unmodelled accel.)
 #       yaw_accel_std: 0.3          # rad/s^2, ctrv only: how fast the turn rate can change
 #       init_heading_std: 0.5       # rad, ctrv only: heading prior (lane direction from the map)
-#       sigma_radial: 0.15          # m, measurement std along the line of sight (measured in CARLA)
-#       sigma_bearing: 0.025        # rad, measurement std across it (x range)
+#       # measurement noise vs range r (fitted in CARLA; refit with characterize_perception.py --fit-noise):
+#       #   along LOS  sqrt(sigma_radial^2 + (radial_growth (r/10)^radial_power)^2)
+#       #   across     sqrt(sigma_tangential^2 + (r sigma_bearing)^2 + (tangential_growth (r/10)^tangential_power)^2)
+#       sigma_radial: 0.02
+#       radial_growth: 0.04
+#       radial_power: 2.5
+#       sigma_tangential: 0.22
+#       tangential_growth: 0.14
+#       tangential_power: 2.0
+#       sigma_bearing: 0.0
+#       position_noise_std: 0.13    # m/sqrt(s), ctrv only: isotropic position random walk
+#       omega_tau: 2.0              # s, ctrv only: turn rate relaxes to 0 (turns end); 0 = off
+#       max_lateral_accel: 9.0      # m/s^2, ctrv only: |turn rate| <= this / speed
 #       # R: [[0.01, 0], [0, 0.04]] # fixed world-frame R instead (from characterize_perception.py)
-#       # extra_position_std: defaults to perception.degradation.position_std
+#       # extra_position_std: 0.0   # m, extra isotropic measurement noise
 #       init_velocity: ego          # ego | zero: velocity prior when a track starts
 #       init_velocity_std: 5.0      # m/s (cv); ctrv uses init_speed_std
 #       gate_prob: 0.999            # chi-square gate on the innovation (0.95 | 0.99 | 0.999 | null)
 #       max_rejections: 5           # gated-out measurements in a row before the track restarts
-#     shadow_trackers:              # extra trackers run on the same sweeps, for comparisons;
-#       - model: cv                 # each logs to perception_<model>.csv next to perception.csv
+#     shadow_trackers:              # extra pipelines on the same sweeps, for comparisons; each logs
+#       - model: cv                 # to perception_<name or model>.csv next to perception.csv
+#       - {model: ctrv, name: ctrv_high, perception: {degradation: {level: high}}}
 
 display:
   enabled: true

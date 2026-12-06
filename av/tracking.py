@@ -105,11 +105,20 @@ class _TrackerBase:
     n = 4
     model = "base"
 
-    def __init__(self, sigma_radial=0.15, sigma_bearing=0.025, extra_position_std=0.0, R=None,
-                 gate_prob=0.999, max_rejections=5, min_range=1.0):
+    # Measurement-noise defaults: fitted (scripts/characterize_perception.py --fit-noise) to
+    # rear-face errors of an Audi A2 lead in Town03, 32-channel LiDAR at 2.5 m, 4-28 m range
+    # (6.7k measurements). Refit for a different sensor, mounting or target vehicle.
+    def __init__(self, sigma_radial=0.02, sigma_bearing=0.0, extra_position_std=0.0, R=None,
+                 gate_prob=0.999, max_rejections=5, min_range=1.0, sigma_tangential=0.22,
+                 radial_growth=0.04, radial_power=2.5, tangential_growth=0.14, tangential_power=2.0,
+                 extra_cov=None):
         self.sigma_radial = float(sigma_radial)
         self.sigma_bearing = float(sigma_bearing)
+        self.sigma_tangential = float(sigma_tangential)
+        self.radial_growth, self.radial_power = float(radial_growth), float(radial_power)
+        self.tangential_growth, self.tangential_power = float(tangential_growth), float(tangential_power)
         self.extra_position_std = float(extra_position_std)
+        self.extra_cov = extra_cov       # optional callable (z, sensor_xy) -> 2x2, e.g. injected noise
         self.R_fixed = None if R is None else np.asarray(R, dtype=float).reshape(2, 2)
         self.gate = None if gate_prob is None else CHI2_2DOF[gate_prob]
         self.max_rejections = int(max_rejections)
@@ -129,17 +138,32 @@ class _TrackerBase:
     def initialized(self):
         return self.x is not None
 
+    def measurement_std(self, rng):
+        """(radial, tangential) measurement std, m, at range rng:
+            radial     = sqrt(sigma_radial^2 + (radial_growth * (r/10)^radial_power)^2)
+            tangential = sqrt(sigma_tangential^2 + (r * sigma_bearing)^2
+                              + (tangential_growth * (r/10)^tangential_power)^2)
+        The growth terms model a LiDAR whose rings spread apart with range: fewer points on the
+        target, so the face is located less precisely (fit them with characterize_perception.py)."""
+        q = rng / 10.0
+        sr = math.sqrt(self.sigma_radial ** 2 + (self.radial_growth * q ** self.radial_power) ** 2)
+        st = math.sqrt(self.sigma_tangential ** 2 + (rng * self.sigma_bearing) ** 2
+                       + (self.tangential_growth * q ** self.tangential_power) ** 2)
+        return sr, st
+
     def R_for(self, z, sensor_xy):
         """Measurement covariance for a world-frame measurement z seen from sensor_xy."""
         extra = self.extra_position_std ** 2 * np.eye(2)
+        if self.extra_cov is not None:
+            extra = extra + np.asarray(self.extra_cov(z, sensor_xy), dtype=float)
         if self.R_fixed is not None:
             return self.R_fixed + extra
         los = np.asarray(z, dtype=float) - np.asarray(sensor_xy, dtype=float)
         rng = max(float(np.hypot(*los)), self.min_range)
         ur = los / rng
         rot = np.array([[ur[0], -ur[1]], [ur[1], ur[0]]])          # columns: radial, tangential
-        D = np.diag([self.sigma_radial ** 2, (rng * self.sigma_bearing) ** 2])
-        return rot @ D @ rot.T + extra
+        sr, st = self.measurement_std(rng)
+        return rot @ np.diag([sr ** 2, st ** 2]) @ rot.T + extra
 
     # ------------------------------------------------------------------
     def initialize(self, z, t, sensor_xy, velocity=None, heading=None):
@@ -305,13 +329,18 @@ class CTRVTracker(_TrackerBase):
         constant omega_decay (s) instead of drifting (e.g. a car waiting at a red light);
       - a negative speed estimate (target moving against the assumed course, e.g. oncoming) is
         folded back into a positive speed with the course turned by 180 degrees.
+    Turns end, so while moving the turn rate also relaxes towards 0 with time constant omega_tau
+    (s); and it is clipped to what a car can do: |omega| <= max_lateral_accel / v and
+    <= max_yaw_rate. Without these, a turn-rate estimate that overshoots at the end of a sharp
+    turn makes the coasting prediction drive in circles.
     """
     n = 5
     model = "ctrv"
     OMEGA_EPS = 1e-4
 
     def __init__(self, accel_std=2.0, yaw_accel_std=0.3, init_speed_std=5.0, init_heading_std=0.5,
-                 init_yaw_rate_std=0.3, low_speed=1.0, omega_decay=0.5, **kwargs):
+                 init_yaw_rate_std=0.3, low_speed=1.0, omega_decay=0.5, position_noise_std=0.13,
+                 omega_tau=2.0, max_lateral_accel=9.0, max_yaw_rate=1.5, **kwargs):
         self.accel_std = float(accel_std)
         self.yaw_accel_std = float(yaw_accel_std)
         self.init_speed_std = float(init_speed_std)
@@ -319,6 +348,10 @@ class CTRVTracker(_TrackerBase):
         self.init_yaw_rate_std = float(init_yaw_rate_std)
         self.low_speed = float(low_speed)
         self.omega_decay = float(omega_decay)
+        self.position_noise_std = float(position_noise_std)
+        self.omega_tau = None if not omega_tau else float(omega_tau)
+        self.max_lateral_accel = None if not max_lateral_accel else float(max_lateral_accel)
+        self.max_yaw_rate = None if not max_yaw_rate else float(max_yaw_rate)
         super().__init__(**kwargs)
 
     # --- model ----------------------------------------------------------
@@ -337,7 +370,18 @@ class CTRVTracker(_TrackerBase):
         return np.array([px, py, v, psi, w])
 
     def _omega_factor(self, v, dt):
-        return math.exp(-dt / self.omega_decay) if abs(v) < self.low_speed else 1.0
+        if abs(v) < self.low_speed:
+            return math.exp(-dt / self.omega_decay)
+        return math.exp(-dt / self.omega_tau) if self.omega_tau else 1.0
+
+    def omega_limit(self, v):
+        """Largest physically plausible |turn rate| at speed v, rad/s (None: unlimited)."""
+        lim = []
+        if self.max_lateral_accel:
+            lim.append(self.max_lateral_accel / max(abs(v), self.low_speed))
+        if self.max_yaw_rate:
+            lim.append(self.max_yaw_rate)
+        return min(lim) if lim else None
 
     def F(self, x, dt):
         """Jacobian of f with respect to the state, evaluated at x."""
@@ -377,6 +421,10 @@ class CTRVTracker(_TrackerBase):
         Q[:2, 2] = Q[2, :2] = qa * b * u
         Q[2, 2] = qa * c
         Q[3:, 3:] = qw * np.array([[a, b], [b, c]])
+        # Small isotropic position random walk (m/sqrt(s)). The CTRV motion has no sideways
+        # freedom, so without it a stopped target's cross-track variance collapses towards zero
+        # while the real error is held up by slowly varying (correlated) measurement offsets.
+        Q[:2, :2] += self.position_noise_std ** 2 * dt * np.eye(2)
         return Q
 
     # --- filter hooks ---------------------------------------------------
@@ -411,6 +459,9 @@ class CTRVTracker(_TrackerBase):
             J[2, 2] = -1.0
             self.P = J @ self.P @ J.T
         self.x[3] = wrap_angle(self.x[3])
+        lim = self.omega_limit(self.x[2])       # project onto physically possible turn rates
+        if lim is not None and abs(self.x[4]) > lim:
+            self.x[4] = math.copysign(lim, self.x[4])
 
     # Fixed standard-normal samples (antithetic pairs) for converting the state distribution to
     # [px, py, vx, vy]: deterministic, cheap, and exact in the limit.

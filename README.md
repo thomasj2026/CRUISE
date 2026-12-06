@@ -51,8 +51,10 @@ Each sweep is turned into a measurement of one target vehicle:
   fit an L-shaped box and keep vehicle-sized clusters. The reported point is the centre of the
   target's nearest end face (its rear bumper). That face is observed directly, so the point does
   not depend on estimating the vehicle's length.
-- **Degrade (controlled variable):** limited field of view or range, random dropout, and
-  additional Gaussian position noise.
+- **Degrade (controlled variable):** limited field of view or range; detection probability that
+  falls with range; independent dropout; bursty outages (a two-state Gilbert-Elliott channel);
+  and position noise along and across the line of sight, so the noise grows with range. The
+  presets `level: none | low | medium | high` set these together.
 - **Associate:** lock on to the nearest vehicle ahead, then follow it by gated nearest neighbour
   using the tracker's predicted covariance.
 
@@ -62,9 +64,22 @@ Two interchangeable filters, both reporting `[x, y, vx, vy]` with covariance `P`
   propagated with the model Jacobian, and the heading prior comes from the HD-map lane direction.
 - **CV KF:** linear constant-velocity model `[x, y, vx, vy]`, used as a comparison.
 
-The measurement noise `R` follows the LiDAR error geometry: it is small along the line of sight
-and grows with range across it. Missed detections cause prediction-only steps, so `P` grows.
-A χ² innovation gate rejects outliers.
+The measurement noise `R` is split into components along and across the line of sight, and both
+grow with range because the LiDAR rings spread apart and fewer points land on the target. The
+default model was fitted to 6.7k CARLA measurements of an Audi A2 lead vehicle at 4–28 m
+(`characterize_perception.py --fit-noise`):
+
+| Range | Along line of sight | Across line of sight |
+|---|---|---|
+| 5 m | 0.02 m | 0.22 m |
+| 15 m | 0.11 m | 0.38 m |
+| 27 m | 0.48 m | 1.04 m |
+
+Injected degradation noise is added to `R` as well, so the filter knows the noise it is given.
+Missed detections cause prediction-only steps, so `P` grows. A χ² innovation gate rejects
+outliers. CTRV also has a small isotropic position process noise, which stops the across-track
+variance of a stopped target from collapsing. Its turn rate relaxes towards zero while moving
+and is clipped to what a car can physically do, so a coasting prediction cannot drive in circles.
 
 ### 3. Uncertainty-Aware Control *(in progress)*
 A longitudinal feedback controller selects safe ego speed adjustments from the estimate `x̂_t`
@@ -132,13 +147,16 @@ Each run writes `runs/<timestamp>/perception.csv`. If `shadow_trackers` is set,
 `perception_<model>.csv` files are written next to it, so filters can be compared on identical
 LiDAR sweeps.
 
-**Degraded-sensing conditions:** copy the config, uncomment the `lidar_tracking` block, and set
-the degradation parameters:
+**Degraded-sensing conditions:** `configs/tracking_town03.yaml` runs CTRV and CV at every noise
+level (`none`, `low`, `medium`, `high`) as shadow pipelines on the same LiDAR sweeps. Every
+condition then sees the same traffic, which separate runs do not. Override any value with `--set`:
 
 ```bash
-mkdir -p experiments && cp config.yaml experiments/noisy.yaml
-#   perception.degradation: {fov_deg: 120, dropout_prob: 0.2, position_std: 0.3}
-python run.py --config experiments/noisy.yaml
+python run.py --config configs/tracking_town03.yaml
+python run.py --config configs/tracking_town03.yaml --set agent.params.perception.degradation.level=high
+python scripts/characterize_perception.py runs/tracking/<timestamp>/perception_ctrv_high.csv --lead-only
+python scripts/replay_tracker.py runs/tracking/<timestamp>/perception.csv --ok-only \
+    --config '{"model": "ctrv"}' --config '{"model": "cv"}'     # filter configs on logged measurements
 ```
 
 **Visualization:** set `display.sensor: lidar` to see detections (yellow), the measurement
@@ -150,6 +168,7 @@ Press ESC to stop. Actors are cleaned up and server settings restored on exit.
 ```
 CRUISE/
 ├── config.yaml          # world, ego, sensors, agent and experiment parameters
+├── configs/             # experiment configs (tracking_town03.yaml: noise-level sweep)
 ├── run.py               # main loop: observe → agent → control → tick
 ├── requirements.txt
 └── av/
