@@ -81,12 +81,42 @@ outliers. CTRV also has a small isotropic position process noise, which stops th
 variance of a stopped target from collapsing. Its turn rate relaxes towards zero while moving
 and is clipped to what a car can physically do, so a coasting prediction cannot drive in circles.
 
-### 3. Uncertainty-Aware Control *(in progress)*
-A longitudinal feedback controller selects safe ego speed adjustments from the estimate `x̂_t`
-and its uncertainty, such as `trace(P_pos)` and the time since the last update. A safety layer
-constrains it. Constrained trajectory adjustments are a possible extension.
+### 3. Safety Layer (`av/safety.py`)
+The safety layer sets a speed limit every tick. It uses only the LiDAR, the ego's own pose and
+the HD map; CARLA ground truth of other actors is never used. Both the baseline and the active
+controller drive under it. It applies these checks along the ego's planned route, not a straight
+box ahead, so curves and turns work:
+- **Path obstacles:** LiDAR points 0.3–2.5 m above the road inside the route corridor. The road
+  height comes from the route waypoints, so hills are not obstacles.
+- **Following distance:** each on-road vehicle cluster, buses and trucks included, gets a
+  constant-velocity Kalman track. The gap to the vehicle ahead must allow stopping with reaction
+  time, taking its speed into account (responsibility-sensitive-safety style).
+- **Yielding:** moving vehicles off the ego's lane are predicted along the map lanes they can
+  follow, or along a straight line close to the ego. If one would occupy a point of the ego's
+  path at the same time as the ego, the ego stops before that point. If the ego is already too
+  close to stop, it is committed and carries on. This covers oncoming traffic when turning left
+  and cross traffic at junctions.
+- **Caution:** stopped or creeping buses and trucks next to the path are passed at 15 km/h,
+  because they can pull out into the lane.
+- **Emergency:** full braking if stopping before an obstacle needs more than 5 m/s².
 
-### 4. Evaluation (`av/evaluation.py`)
+Traffic lights follow the proposal's step 4: CARLA's light states and the HD map, not camera
+detection. The ego and the scripted lead find the next stop line on their route and brake
+smoothly to stop before it on red, and on yellow when they can still stop comfortably. Before
+this, cars only reacted inside CARLA's trigger volume at the line, too late to stop, and rolled
+through red lights. Crossing a stop line on red is counted for evaluation (`ego_ran_red` and
+`lead_ran_red` in `safety.csv`).
+
+Each run writes `safety.csv`. `scripts/safety_report.py` summarizes it: what limited the speed,
+yields, emergency brakes, collisions, and ground-truth gap and time to collision. The ground
+truth there is for evaluation only.
+
+### 4. Uncertainty-Aware Control *(in progress)*
+A longitudinal feedback controller selects ego speed adjustments from the estimate `x̂_t` and
+its uncertainty, such as `trace(P_pos)` and the time since the last update. The safety layer
+limits it. Constrained trajectory adjustments are a possible extension.
+
+### 5. Evaluation (`av/evaluation.py`)
 Every tick, the measurement and the estimate are logged against CARLA ground truth.
 Ground truth is used **only** for evaluation.
 
@@ -174,7 +204,8 @@ CRUISE/
 └── av/
     ├── env.py           # CARLA connection, sync mode, spawning, reset/step/close
     ├── sensors.py       # sensor registry + converters (raw CARLA data → numpy)
-    ├── agents.py        # agents: idle, autopilot, waypoint_follower, lidar_aeb, lidar_tracking
+    ├── agents.py        # agents: idle, autopilot, waypoint_follower, lidar_aeb, safe_waypoint, lidar_tracking
+    ├── safety.py        # safety layer: path obstacles, following distance, yielding, caution
     ├── perception.py    # LiDAR detection, sensing degradation, target association
     ├── tracking.py      # CTRV EKF and CV KF
     ├── evaluation.py    # ground-truth logging (evaluation only)

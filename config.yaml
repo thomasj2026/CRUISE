@@ -77,6 +77,14 @@ agent:
 #     target_speed_kmh: 30
 #     lead_vehicle: {enabled: true, distance: 20, speed_kmh: null, blueprint: vehicle.audi.a2}
 #     on_road_only: true            # drop detections that are not on a driving lane (HD map)
+#     safety:                       # safety layer (av/safety.py); the same for baseline and active
+#       enabled: true
+#       t_react: 0.5                # s, reaction time in the following distance
+#       b_comfort: 3.0              # m/s^2, planned braking
+#       d_min: 3.0                  # m, standstill gap
+#       horizon: 5.0                # s, prediction of other vehicles for yielding
+#       time_margin: 1.0            # s, required time separation at a crossing point
+#       pass_large_speed: 4.2       # m/s, passing stopped buses / trucks next to the path
 #     log_dir: runs                 # writes runs/<timestamp>/perception.csv
 #     perception:
 #       detector:

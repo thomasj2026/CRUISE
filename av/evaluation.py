@@ -80,6 +80,143 @@ def actor_reference(actor, reference, sensor_xy):
     return front, "front"
 
 
+SAFETY_FIELDS = [
+    "step", "t", "ego_x", "ego_y", "ego_speed", "v_target", "v_allow", "reason", "emergency",
+    "committed", "yielding_to", "obstacle_gap", "obstacle_speed", "n_tracks", "n_conflicts",
+    "red_light", "collisions", "ego_ran_red", "lead_ran_red",
+    "conflict_x", "conflict_y", "conflict_obj_x", "conflict_obj_y", "conflict_obj_vx", "conflict_obj_vy",
+    "conflict_s", "conflict_t_ego", "conflict_t_obj",
+    # evaluation-only ground truth
+    "gt_nearest_id", "gt_nearest_dist", "gt_nearest_fwd", "gt_nearest_right", "gt_nearest_vfwd",
+    "gt_nearest_vright", "trk_near_gt_dist", "trk_near_gt_vfwd", "trk_near_gt_vright",
+    "trk_near_gt_hits", "trk_near_gt_vstd",
+    "gt_conflict_obj_type", "gt_conflict_obj_dist", "gt_conflict_obj_vfwd", "gt_conflict_obj_vright",
+    "gt_lead_id", "gt_lead_gap", "gt_lead_closing", "gt_lead_ttc",
+]
+
+
+class SafetyLogger:
+    """One row per tick: the safety layer's decision plus evaluation-only ground truth.
+
+    gt_nearest_dist  centre distance to the nearest other vehicle, m
+    gt_lead_*        the nearest vehicle ahead of the ego within 1.8 m of its heading line:
+                     bumper-to-bumper gap (m), closing speed (m/s, + = approaching) and
+                     time to collision gap / closing (s, only when closing)
+    collisions       collision events reported by the collision sensor(s) this tick
+    """
+
+    def __init__(self, path, world, ego, sensors=None):
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        self.path, self.world, self.ego = path, world, ego
+        self.collision_sensors = [n for n, s in (sensors or {}).items() if getattr(s, "type", "") == "collision"]
+        self._f = open(path, "w", newline="", encoding="utf-8")
+        self._w = csv.DictWriter(self._f, fieldnames=SAFETY_FIELDS)
+        self._w.writeheader()
+        self.rows = 0
+
+    def log(self, step, obs, decision, v_target, n_tracks, red_light=False, tracks=None, extra=None):
+        e = obs["ego"]
+        row = {"step": step, "t": round(obs["timestamp"], 4), "ego_x": e["x"], "ego_y": e["y"],
+               "ego_speed": e["speed"], "v_target": v_target, "red_light": int(bool(red_light)),
+               "n_tracks": n_tracks,
+               "collisions": sum(len(obs["sensors"].get(n) or []) for n in self.collision_sensors),
+               **(extra or {})}
+        if decision is not None:
+            row.update(v_allow=None if math.isinf(decision.v_allow) else decision.v_allow,
+                       reason=decision.reason, emergency=int(decision.emergency),
+                       committed=int(decision.committed), yielding_to=decision.yielding_to,
+                       obstacle_gap=decision.obstacle_gap, obstacle_speed=decision.obstacle_speed,
+                       n_conflicts=len(decision.conflicts))
+            if decision.conflicts:
+                c = min(decision.conflicts, key=lambda c: c.s_ego)
+                row.update(conflict_x=c.point[0], conflict_y=c.point[1], conflict_obj_x=c.track_xy[0],
+                           conflict_obj_y=c.track_xy[1], conflict_obj_vx=c.track_v[0],
+                           conflict_obj_vy=c.track_v[1], conflict_s=c.s_ego,
+                           conflict_t_ego=f"{c.t_ego[0]:.1f}-{c.t_ego[1]:.1f}",
+                           conflict_t_obj=f"{c.t_obj[0]:.1f}-{c.t_obj[1]:.1f}")
+        row.update(self._ground_truth(e, tracks or []))
+        if decision is not None and decision.conflicts:
+            row.update(self._conflict_truth(e, min(decision.conflicts, key=lambda c: c.s_ego)))
+        self._w.writerow({k: (round(v, 4) if isinstance(v, float) else v) for k, v in row.items()})
+        self.rows += 1
+        if self.rows % 100 == 0:
+            self._f.flush()
+
+    def _ground_truth(self, e, tracks):
+        tf = e["transform"]
+        yaw = math.radians(tf.rotation.yaw)
+        u = np.array([math.cos(yaw), math.sin(yaw)])
+        p = np.array([tf.location.x, tf.location.y])
+        v_ego = np.array(e["velocity"][:2])
+        ext = self.ego.bounding_box.extent.x
+        out, nearest, lead = {}, None, None
+        for a in self.world.get_actors().filter("vehicle.*"):
+            if a.id == self.ego.id:
+                continue
+            c = actor_center(a)[:2]
+            d = float(np.linalg.norm(c - p))
+            if nearest is None or d < nearest[0]:
+                nearest = (d, a.id)
+            rel = c - p
+            ahead, lateral = float(rel @ u), float(abs(rel[0] * u[1] - rel[1] * u[0]))
+            if ahead > 0 and lateral < 1.8:
+                gap = ahead - ext - a.bounding_box.extent.x
+                if lead is None or gap < lead[0]:
+                    va = a.get_velocity()
+                    closing = float((v_ego - np.array([va.x, va.y])) @ u)
+                    lead = (gap, a.id, closing)
+        if nearest is not None:
+            out.update(gt_nearest_id=nearest[1], gt_nearest_dist=nearest[0])
+            a = self.world.get_actor(nearest[1])
+            if a is not None:
+                c = actor_center(a)[:2]
+                rel, va = c - p, a.get_velocity()
+                vr = np.array([va.x, va.y])
+                to_ego = lambda w: (float(w @ u), float(-w[0] * u[1] + w[1] * u[0]))   # (fwd, right)
+                (out["gt_nearest_fwd"], out["gt_nearest_right"]) = to_ego(rel)
+                (out["gt_nearest_vfwd"], out["gt_nearest_vright"]) = to_ego(vr)
+                # what the safety layer's object tracker believes about this vehicle (diagnostics)
+                best = None
+                for tr in tracks:
+                    d = float(np.linalg.norm(tr.position - c))
+                    if d < 4.0 and (best is None or d < best[0]):
+                        best = (d, tr)
+                if best is not None:
+                    d, tr = best
+                    out["trk_near_gt_dist"] = d
+                    (out["trk_near_gt_vfwd"], out["trk_near_gt_vright"]) = to_ego(tr.velocity)
+                    out["trk_near_gt_hits"], out["trk_near_gt_vstd"] = tr.hits, tr.velocity_std
+        if lead is not None:
+            gap, aid, closing = lead
+            out.update(gt_lead_id=aid, gt_lead_gap=gap, gt_lead_closing=closing)
+            if closing > 0.1:
+                out["gt_lead_ttc"] = max(gap, 0.0) / closing
+        return out
+
+    def _conflict_truth(self, e, c):
+        """Ground truth of the actor (vehicle or walker) nearest the object yielded to."""
+        yaw = math.radians(e["transform"].rotation.yaw)
+        u = np.array([math.cos(yaw), math.sin(yaw)])
+        best = None
+        for a in self.world.get_actors():
+            if a.id == self.ego.id or not (a.type_id.startswith("vehicle.") or a.type_id.startswith("walker.")):
+                continue
+            d = float(np.linalg.norm(actor_center(a)[:2] - c.track_xy))
+            if best is None or d < best[0]:
+                best = (d, a)
+        if best is None:
+            return {}
+        d, a = best
+        v = a.get_velocity()
+        w = np.array([v.x, v.y])
+        return {"gt_conflict_obj_type": a.type_id, "gt_conflict_obj_dist": d,
+                "gt_conflict_obj_vfwd": float(w @ u), "gt_conflict_obj_vright": float(-w[0] * u[1] + w[1] * u[0])}
+
+    def close(self):
+        if not self._f.closed:
+            self._f.close()
+
+
 class PerceptionLogger:
     def __init__(self, path, degradation=None, reference="rear", match_radius=2.5):
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
