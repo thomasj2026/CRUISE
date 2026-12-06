@@ -8,13 +8,17 @@ last word: the commanded speed is capped by its limit downstream.
 Each tick, a short receding-horizon search:
   1. Candidates: constant accelerations a in `accels` held for `horizon` s (speed clipped to
      [0, v_max]).
-  2. For each candidate, predict the ego along its route and the target with its estimated
-     velocity, so the range r(t) to the target over the horizon.
+  2. For each candidate, predict the ego along its route (position and heading) and the target
+     with its estimated velocity, so the range r(t) and the bearing b(t) of the target in the
+     sensor frame over the horizon.
   3. Propagate the expected tracking covariance with a constant-velocity Kalman surrogate:
      prediction with the tracker's process noise, then the expected update for `meas_per_step`
      measurements of noise R(r) (the tracker's own range-dependent model, incl. injected noise),
-     each arriving with probability p_d(r) (detection model):
+     each arriving with probability p_d(r, b) (the FOV model: the LiDAR's range falloff times
+     the sensing limits, i.e. a limited field of view, maximum range, dropout and weather):
          P <- P - p_d * P H' (H P H' + R)^-1 H P
+     With a limited FOV the target drops out of view in a turn, so candidates that keep it in
+     view (e.g. hanging back on a curve) score better.
      This is the expected-information (modified Riccati) approximation: it needs no measurement
      values, only where the ego will be.
   4. Cost  J(a) = mean_t trace(P_pos(t))
@@ -72,11 +76,15 @@ class ActivePerceptionController:
         accel_std    the tracker's process noise (m/s^2, continuous white-noise acceleration)
         ego_xy       ego (sensor) position now; path_xy: its route ahead, (N, 2)
         v_ref        cruise speed the ego would otherwise drive; v_max: speed cap
-        p_detect_extra  optional f(r) multiplying p_d (e.g. simulated degradation dropout)
+        p_detect_extra  optional f(r, bearing) multiplying p_d: the simulated sensing limits
+                        (SensorDegradation.detection_probability: FOV, max range, dropout, weather);
+                        bearing in rad in the sensor frame, 0 = straight ahead
         """
         dt, n = self.dt, max(1, int(round(self.horizon / self.dt)))
         path = np.vstack([np.asarray(ego_xy, dtype=float)[:2], np.asarray(path_xy, dtype=float)[:, :2]])
         s_path = path_arclength(path)
+        seg = np.diff(path, axis=0)
+        seg_heading = np.arctan2(seg[:, 1], seg[:, 0]) if len(seg) else np.zeros(1)
         x0, P0 = np.asarray(est.x, dtype=float), np.asarray(est.P, dtype=float)
         F = np.eye(4)
         F[0, 2] = F[1, 3] = dt
@@ -101,7 +109,11 @@ class ActivePerceptionController:
                 u = path[-1] - path[-2]
                 u = u / max(np.linalg.norm(u), 1e-9)
                 ego[over] = path[-1] + (s[over] - s_path[-1])[:, None] * u
-            rng = np.linalg.norm(target - ego, axis=1)
+            los = target - ego
+            rng = np.linalg.norm(los, axis=1)
+            idx = np.clip(np.searchsorted(s_path, s, side="right") - 1, 0, len(seg_heading) - 1)
+            bearing = np.arctan2(los[:, 1], los[:, 0]) - seg_heading[idx]
+            bearing = (bearing + np.pi) % (2 * np.pi) - np.pi
             # safety: a steep penalty on planned speeds the following distance does not allow
             # (soft, so that when every candidate is too fast the least bad one, i.e. the
             # hardest braking, wins; the safety layer enforces the hard limit downstream)
@@ -113,7 +125,7 @@ class ActivePerceptionController:
             tr = np.empty(n)
             for k in range(n):
                 P = F @ P @ F.T + Q
-                pd = self.p_detect(rng[k]) * (p_detect_extra(rng[k]) if p_detect_extra else 1.0)
+                pd = self.p_detect(rng[k]) * (p_detect_extra(rng[k], bearing[k]) if p_detect_extra else 1.0)
                 if pd > 1e-3:
                     R = np.asarray(R_for(target[k], ego[k]), dtype=float) / self.meas_per_step
                     S = H @ P @ H.T + R

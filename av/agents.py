@@ -12,10 +12,11 @@ import numpy as np
 import carla
 
 from .evaluation import PerceptionLogger, SafetyLogger, actor_center, actor_reference
-from .perception import LidarTargetPerception, LidarVehicleDetector, transform_points
+from .perception import LidarTargetPerception, LidarVehicleDetector, SensorDegradation, transform_points
 from .control import ActivePerceptionController
 from .safety import SafetyLayer
 from .tracking import make_tracker
+from .weather import apply_friction
 from .sensors import make_transform
 
 AGENT_REGISTRY = {}
@@ -114,6 +115,7 @@ class WaypointFollowerAgent(Agent):
         if traffic_lights not in ("lookahead", "trigger"):
             raise ValueError("traffic_lights must be 'lookahead' or 'trigger'")
         self.traffic_lights, self.b_light, self.yellow_decel = traffic_lights, float(b_light), float(yellow_decel)
+        self._b_light_dry, self._yellow_decel_dry = self.b_light, self.yellow_decel
         self.target_speed = target_speed_kmh / 3.6
         self.k_ld, self.min_ld = lookahead_gain, min_lookahead
         self.kp, self.ki, self.kd = kp, ki, kd
@@ -129,6 +131,10 @@ class WaypointFollowerAgent(Agent):
         self.wheelbase = 2.9
         wheels = self.vehicle.get_physics_control().wheels
         self.max_steer = math.radians(wheels[0].max_steer_angle) if wheels else math.radians(70.0)
+        # weather: plan gentler braking on a slippery road (av/weather.py)
+        self.decel_scale = getattr(getattr(env, "weather", None), "decel_scale", 1.0)
+        self.b_light = self._b_light_dry * self.decel_scale
+        self.yellow_decel = self._yellow_decel_dry * self.decel_scale
         self._init_lights(env.world)
 
     def _init_lights(self, world):
@@ -341,8 +347,15 @@ class SafeWaypointAgent(WaypointFollowerAgent):
         self.safety = SafetyLayer(front_offset=bb.location.x + bb.extent.x,
                                   rear_offset=bb.extent.x - bb.location.x,
                                   half_width=bb.extent.y, **self.safety_params)
+        # weather: everyone brakes less on a slippery road, so plan longer gaps
+        for k in ("b_comfort", "b_object", "b_emergency_trigger"):
+            setattr(self.safety, k, getattr(self.safety, k) * self.decel_scale)
         self._safety_detector = LidarVehicleDetector(mount_height=mount.get("z", 0.0),
                                                      **self.safety_detector_params)
+        # weather degrades the safety layer's view of other vehicles too (misses, noise, outages)
+        w_sensor = getattr(getattr(env, "weather", None), "sensor", None)
+        self._safety_degradation = (SensorDegradation(weather=dict(w_sensor), seed=env.cfg.get("seed"))
+                                    if w_sensor else None)
         self.safety_decision = None
         self._road_lanes = carla.LaneType.Driving | carla.LaneType.Parking | carla.LaneType.Shoulder | carla.LaneType.Bidirectional
 
@@ -357,8 +370,15 @@ class SafeWaypointAgent(WaypointFollowerAgent):
         dets, sizes = [], []
         if pts is not None and len(pts):
             z = self.vehicle.get_location().z
-            for d in self._safety_detector.detect(pts):
-                c = transform_points(M, d.vehicle_center if d.vehicle_center is not None else d.center)
+            found = self._safety_detector.detect(pts)
+            if self._safety_degradation is not None:
+                found = self._safety_degradation.apply(found, obs["timestamp"])
+            for d in found:
+                c = d.vehicle_center if d.vehicle_center is not None else d.center
+                if d.measured is not None:          # injected noise, if any
+                    c = np.asarray(c, dtype=float).copy()
+                    c[:2] = c[:2] + (d.measured[:2] - d.center[:2])
+                c = transform_points(M, c)
                 # vehicles are on the road (incl. parking / shoulder lanes); poles, trees and
                 # walls are not, and their jittering clusters would look like slow movers
                 loc = carla.Location(x=float(c[0]), y=float(c[1]), z=z)
@@ -560,6 +580,9 @@ class LidarTrackingAgent(SafeWaypointAgent):
             tp = dict(tparams)
             label = tp.pop("name", None)
             perception_params = _deep_merge(self.perception_params, tp.pop("perception", None) or {})
+            weather_sensor = getattr(getattr(env, "weather", None), "sensor", None)
+            if weather_sensor:      # the environment degrades every pipeline's LiDAR the same way
+                perception_params = _deep_merge(perception_params, {"degradation": {"weather": dict(weather_sensor)}})
             perception = LidarTargetPerception.from_params(
                 perception_params, mount_height=mount.get("z", 0.0), seed=env.cfg.get("seed"))
             tp.pop("init_velocity", None)
@@ -620,7 +643,9 @@ class LidarTrackingAgent(SafeWaypointAgent):
                 speed_amplitude_kmh=float(cfg.get("speed_amplitude_kmh", 6.0)),
                 speed_period=float(cfg.get("speed_period", 20.0)),
                 max_gap=float(cfg.get("max_gap", 20.0)), wait_gap=float(cfg.get("wait_gap", 28.0)),
-                traffic_lights=cfg.get("traffic_lights", self.traffic_lights))
+                traffic_lights=cfg.get("traffic_lights", self.traffic_lights),
+                b_light=self.b_light, yellow_decel=self.yellow_decel)
+            apply_friction(lead, getattr(getattr(self.env, "weather", None), "friction", 1.0))
             self.lead_driver.attach(self.env, lead, route[k:], self.vehicle)
             self.env.npc_ids.append(lead.id)   # destroyed by the env with the other NPCs
             print(f"[lidar_tracking] lead vehicle {lead.type_id} (id {lead.id}) spawned "
@@ -793,9 +818,12 @@ class LidarActiveAgent(LidarTrackingAgent):
         super().setup(env)
         # range (sensor to the target's reference point, its rear face) -> bumper gap
         front_from_sensor = self.safety.front_offset - float(self.mount_matrix[0, 3])
+        params = dict(self.ctrl_params)
+        accels = np.asarray(params.pop("accels", np.linspace(-3.0, 2.0, 11)), dtype=float)
+        accels = np.where(accels < 0, accels * self.decel_scale, accels)   # weather: gentler braking
         self.controller = ActivePerceptionController(
             gap_fn=lambda r, v_obj: self.safety._v_for_gap(r - front_from_sensor, v_obj),
-            **self.ctrl_params)
+            accels=accels, **params)
 
     def _v_max(self):
         v = (self.max_speed_kmh / 3.6) if self.max_speed_kmh is not None else 1.25 * self.target_speed

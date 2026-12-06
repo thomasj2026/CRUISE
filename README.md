@@ -55,6 +55,30 @@ Each sweep is turned into a measurement of one target vehicle:
   falls with range; independent dropout; bursty outages (a two-state Gilbert-Elliott channel);
   and position noise along and across the line of sight, so the noise grows with range. The
   presets `level: none | low | medium | high` set these together.
+- **Field-of-view model:** the probability of detecting a vehicle at range r and bearing θ is
+  `p_d(r, θ) = 0` outside `fov_deg` or beyond `max_range`. Inside, it is
+  `(1 − dropout) · Π_i 1/(1 + e^((r − r50_i)/w_i))`: the LiDAR's own falloff (fitted from logs),
+  times any falloffs from the noise level and the weather. The simulation draws its misses from
+  this model, and the active controller plans with it.
+- **Environmental conditions (`av/weather.py`):** `weather: clear | rain | heavy_rain | fog`
+  affects both the sensor and the robot. CARLA's weather changes only how the scene looks, so
+  each condition also sets:
+  - the LiDAR effects: a shorter detection range, more dropouts, more noise, and outages from
+    spray. These are stacked on top of the noise level and also applied to the safety layer's
+    view;
+  - the tyre friction of the ego, the lead and all traffic, so the vehicles really do brake and
+    corner worse;
+  - the braking the ego plans with (safety gaps, traffic lights, controller).
+
+  | condition | LiDAR 50 % range | dropout | noise (radial / across) | outages | friction | planned braking |
+  |---|---|---|---|---|---|---|
+  | clear | ~25 m (LiDAR only) | – | – | – | 1.0 | 1.0 |
+  | rain | 24 m | 8 % | 5 cm / 4 mrad | 0.05 /s, 0.5 s | 0.75 | 0.8 |
+  | heavy_rain | 18 m | 15 % | 10 cm / 8 mrad | 0.15 /s, 1 s | 0.6 | 0.65 |
+  | fog | 15 m | 10 % | 4 cm / 3 mrad | – | 0.9 | 0.9 |
+
+  These values are representative, not calibrated, and any of them can be overridden in the
+  config.
 - **Associate:** lock on to the nearest vehicle ahead, then follow it by gated nearest neighbour
   using the tracker's predicted covariance.
 
@@ -123,9 +147,11 @@ The planner is a short receding-horizon search. It tries 11 constant acceleratio
    gives the range r(t);
 2. propagates the expected tracking covariance with a constant-velocity Kalman surrogate:
    the tracker's own process noise, then the expected update
-   `P ← P − p_d(r) · P Hᵀ (H P Hᵀ + R(r))⁻¹ H P`. Here `R(r)` is the tracker's range-dependent
-   measurement noise, including any injected noise. `p_d(r) = 1 / (1 + exp((r − 25)/4))` is
-   the detection probability fitted to the lead-vehicle logs, times the degradation's dropout;
+   `P ← P − p_d(r, θ) · P Hᵀ (H P Hᵀ + R(r))⁻¹ H P`. Here `R(r)` is the tracker's range-dependent
+   measurement noise, including any injected noise. `p_d(r, θ)` is the field-of-view model
+   above, evaluated at the target's predicted range and bearing from the ego's predicted
+   heading. With a limited field of view, the planner foresees losing the target in a turn and
+   hangs back to keep it in view;
 3. scores the candidate with
    `J = mean trace(P_pos) + w_speed · mean((v − v_cruise)/v_cruise)² + w_accel · a²
    + w_gap · mean(max(v − v_safe(r), 0)²)`. The last term keeps the plan outside the safety
@@ -219,6 +245,10 @@ python run.py --config configs/tracking_town03.yaml --set "agent.params.shadow_t
 python scripts/compare_runs.py baseline=runs/tracking/<stamp> active=runs/active/<stamp>
 ```
 
+Add `--set weather=fog` (or `rain`, `heavy_rain`) to repeat the comparison under a weather
+condition, and `--set agent.params.perception.degradation.fov_deg=120` for a forward-facing
+sensor.
+
 `compare_runs.py` pools runs that share a label, such as several seeds. It reports lead-tracking
 availability, RMSE, trace(P), NEES, range, collisions, red lights run, emergency brakes, TTC,
 distance, speed, and RMS acceleration and jerk.
@@ -237,6 +267,7 @@ CRUISE/
 ├── requirements.txt
 └── av/
     ├── env.py           # CARLA connection, sync mode, spawning, reset/step/close
+    ├── weather.py       # weather conditions: visual + LiDAR + tyre friction / braking
     ├── sensors.py       # sensor registry + converters (raw CARLA data → numpy)
     ├── agents.py        # agents: idle, autopilot, waypoint_follower, lidar_aeb, safe_waypoint, lidar_tracking, lidar_active
     ├── safety.py        # safety layer: path obstacles, following distance, yielding, caution

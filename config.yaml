@@ -11,7 +11,10 @@ carla:
   follow_spectator: true     # move the server window's camera behind the ego car
 
 seed: 42                     # null for a different run each time
-weather: ClearNoon           # any carla.WeatherParameters preset, e.g. WetCloudySunset, HardRainNight
+weather: ClearNoon           # a carla.WeatherParameters preset (visual only), or a condition that also
+                             # affects the LiDAR and the vehicles (av/weather.py): clear | rain |
+                             # heavy_rain | fog, or a dict with overrides, e.g.
+                             # {condition: fog, friction: 0.8, sensor: {detect_range50: 12}}
 
 ego:
   blueprint: vehicle.tesla.model3
@@ -93,7 +96,8 @@ agent:
 #         reference: rear           # rear (rear-face centre) | center | bbox | centroid
 #       degradation:                # simulated sensing limits, on top of CARLA's LiDAR model
 #         level: none               # none | low | medium | high preset; explicit keys override it
-#         fov_deg: 360              # e.g. 120 for a forward-facing sensor
+#         fov_deg: 360              # e.g. 120 for a forward-facing sensor (the active controller
+#                                   #   plans with it: detection probability depends on bearing)
 #         max_range: null           # m
 #         dropout_prob: 0.0         # chance a detection is lost each tick
 #         detect_range50: null      # m, range where detection probability falls to 50% (0: off)

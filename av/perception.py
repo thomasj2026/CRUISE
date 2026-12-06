@@ -339,6 +339,13 @@ class SensorDegradation:
                  bearing_std             across it, rad (so the noise grows with range)
     level:       none | low | medium | high, a preset of the above (NOISE_LEVELS); any parameter
                  given explicitly overrides the preset.
+    weather:     dict of the same effects from the environment (av/weather.py), stacked on top:
+                 noise stds add in quadrature, dropouts and range falloffs multiply, outage
+                 rates add. So a noise level and a weather condition combine instead of one
+                 replacing the other.
+
+    detection_probability(r, bearing) is the FOV model used for planning: 0 outside fov_deg or
+    beyond max_range, else (1 - dropout) times the range falloffs (outages not included).
 
     covariance(z, sensor_xy) is the covariance of the injected position noise for a measurement:
     pass it to the tracker (extra_cov) so the filter knows about it. All randomness comes from
@@ -357,7 +364,7 @@ class SensorDegradation:
 
     def __init__(self, fov_deg=360.0, max_range=None, dropout_prob=None, position_std=None, seed=None,
                  radial_std=None, bearing_std=None, detect_range50=None, detect_width=None,
-                 burst_rate=None, burst_duration=None, level="none"):
+                 burst_rate=None, burst_duration=None, level="none", weather=None):
         if level not in self.NOISE_LEVELS:
             raise ValueError(f"unknown degradation level '{level}'. Available: {sorted(self.NOISE_LEVELS)}")
         preset = self.NOISE_LEVELS[level]
@@ -374,9 +381,32 @@ class SensorDegradation:
         self.detect_width = pick("detect_width", detect_width, 2.0)
         self.burst_rate = pick("burst_rate", burst_rate, 0.0)
         self.burst_duration = pick("burst_duration", burst_duration, 1.0)
+        # range falloffs as a list, so the weather's can be stacked on the level's
+        self.falloffs = [] if self.detect_range50 is None else [(self.detect_range50, self.detect_width)]
+        self.weather = dict(weather or {})
+        if self.weather:
+            self._stack(self.weather)
         self.rng = np.random.default_rng(seed)
         self.in_burst = False
         self._t = None
+
+    def _stack(self, w):
+        unknown = set(w) - {"dropout_prob", "position_std", "radial_std", "bearing_std",
+                            "detect_range50", "detect_width", "burst_rate", "burst_duration"}
+        if unknown:
+            raise ValueError(f"unknown weather sensor effects {sorted(unknown)}")
+        self.dropout_prob = 1.0 - (1.0 - self.dropout_prob) * (1.0 - float(w.get("dropout_prob", 0.0)))
+        for k in ("position_std", "radial_std", "bearing_std"):
+            setattr(self, k, math.hypot(getattr(self, k), float(w.get(k, 0.0))))
+        if w.get("detect_range50"):
+            self.falloffs.append((float(w["detect_range50"]), float(w.get("detect_width", 2.0))))
+        rate = float(w.get("burst_rate", 0.0))
+        if rate > 0:
+            # combined outage channel: rates add, mean duration weighted by rate
+            dur = float(w.get("burst_duration", 1.0))
+            total = self.burst_rate + rate
+            self.burst_duration = (self.burst_rate * self.burst_duration + rate * dur) / total
+            self.burst_rate = total
 
     def visible(self, xy):
         """Is a sensor-frame point inside the simulated FOV and range?"""
@@ -387,11 +417,23 @@ class SensorDegradation:
             return False
         return True
 
-    def detection_probability(self, r):
-        """Probability that a detection at range r (m) survives dropout (outages not included)."""
+    def in_fov(self, r, bearing=None):
+        """Inside max_range and, if a bearing (rad, sensor frame, 0 = ahead) is given, fov_deg."""
+        if self.max_range is not None and r > self.max_range:
+            return False
+        if bearing is not None and self.fov_deg < 360.0 and abs(math.degrees(bearing)) > self.fov_deg / 2:
+            return False
+        return True
+
+    def detection_probability(self, r, bearing=None):
+        """Probability that a vehicle at range r (m) and bearing (rad, sensor frame; None: not
+        checked) is detected: the FOV / range limits, dropout and range falloffs (outages, which
+        come in bursts, are not included)."""
+        if not self.in_fov(r, bearing):
+            return 0.0
         p = 1.0 - self.dropout_prob
-        if self.detect_range50 is not None:
-            p *= 1.0 / (1.0 + math.exp((r - self.detect_range50) / max(self.detect_width, 1e-6)))
+        for r50, width in self.falloffs:
+            p *= 1.0 / (1.0 + math.exp((r - r50) / max(width, 1e-6)))
         return p
 
     def noise_std(self, r):
@@ -431,7 +473,7 @@ class SensorDegradation:
             if self.in_burst:
                 continue
             r = float(np.hypot(*d.center))
-            p = self.detection_probability(r)
+            p = self.detection_probability(r)          # FOV already checked by visible()
             if p < 1.0 and self.rng.random() >= p:
                 continue
             sr, st = self.noise_std(r)

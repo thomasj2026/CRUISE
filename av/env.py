@@ -7,6 +7,7 @@ import random
 import carla
 
 from .sensors import Sensor
+from .weather import apply_friction, resolve as resolve_weather
 
 
 class CarlaEnv:
@@ -37,9 +38,13 @@ class CarlaEnv:
         if cfg.get("seed") is not None:
             self.tm.set_random_device_seed(int(cfg["seed"]))
 
-        weather = cfg.get("weather")
-        if weather:
-            self.world.set_weather(getattr(carla.WeatherParameters, weather))
+        # weather: visual (CARLA) + effects on the sensor and the vehicles (av/weather.py)
+        self.weather = resolve_weather(cfg.get("weather"))
+        if cfg.get("weather"):
+            self.world.set_weather(self.weather.carla_parameters())
+        if self.weather.name != "clear":
+            print(f"[env] weather '{self.weather.name}': tyre friction x{self.weather.friction}, "
+                  f"planned braking x{self.weather.decel_scale}, LiDAR {self.weather.sensor}")
 
         self.ego = None
         self.sensors = {}
@@ -117,6 +122,7 @@ class CarlaEnv:
                 break
         if self.ego is None:
             raise RuntimeError("Could not spawn the ego vehicle (spawn point occupied?)")
+        apply_friction(self.ego, self.weather.friction)
         self._tick()
 
     def _spawn_sensors(self):
@@ -148,6 +154,9 @@ class CarlaEnv:
         ]
         results = self.client.apply_batch_sync(batch, self.sync)
         self.npc_ids = [r.actor_id for r in results if not r.error]
+        if abs(self.weather.friction - 1.0) > 1e-6:
+            for i in self.npc_ids:
+                apply_friction(self.world.get_actor(i), self.weather.friction)
         print(f"[env] Spawned {len(self.npc_ids)} NPC vehicles")
 
     def _observe(self):
