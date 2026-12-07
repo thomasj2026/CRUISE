@@ -143,3 +143,55 @@ class ActivePerceptionController:
         k = min(len(v) - 1, max(0, int(round(self.command_lead / dt)) - 1))
         return ControlPlan(v_cmd=float(v[k]), accel=float(a), cost=float(cost), mean_trace=mean_trace,
                            range_end=float(r_end), costs=costs)
+
+
+class Reacquisition:
+    """
+    What the active agent does right after losing the target, instead of falling back to the
+    cruise speed (with which a lead faster than the cruise speed is never caught again).
+
+    The along-route gap to the lost target is dead-reckoned from the last good estimate,
+        g <- g + (v_target - v_ego) dt          (v_target: its last estimated speed)
+    and, while the target is estimated beyond gap_ref, the ego drives the speed that brings the
+    gap back to gap_ref,
+        v = clip(v_target + gain (g - gap_ref), 0, v_max)
+    for at most `timeout` s (the dead-reckoned gap is meaningless after that). It only ever
+    chases: a target lost close by (a missed detection, an occlusion) leaves the ego at its
+    cruise speed, with the safety layer keeping the distance. Traffic lights and the safety
+    layer still cap the speed downstream. No ground truth is used.
+    """
+
+    def __init__(self, timeout=10.0, gap_ref=15.0, gain=0.5):
+        self.timeout, self.gap_ref, self.gain = float(timeout), float(gap_ref), float(gain)
+        self.reset()
+
+    def reset(self):
+        self.t_lost = None
+        self.gap = None
+        self.v_target = 0.0
+        self._t = None
+        self._last = None          # (t, range, target speed) of the last good estimate
+
+    def observe(self, t, rng, v_target):
+        """Call every tick the target is tracked: remembers where it was."""
+        self._last = (float(t), float(rng), float(v_target))
+        self.t_lost = None
+
+    def active(self, t):
+        return self._last is not None and (self.t_lost is None or t - self.t_lost <= self.timeout)
+
+    def step(self, t, v_ego, v_max):
+        """Speed command while the target is lost (None when there is nothing to chase)."""
+        if self._last is None:
+            return None
+        if self.t_lost is None:                      # just lost: start from the last estimate
+            self.t_lost, self._t = self._last[0], self._last[0]
+            self.gap, self.v_target = self._last[1], self._last[2]
+        if t - self.t_lost > self.timeout:
+            return None
+        dt = max(0.0, t - self._t)
+        self._t = t
+        self.gap += (self.v_target - v_ego) * dt
+        if self.gap <= self.gap_ref:                 # close enough: no chase, cruise
+            return None
+        return float(np.clip(self.v_target + self.gain * (self.gap - self.gap_ref), 0.0, v_max))

@@ -13,7 +13,7 @@ import carla
 
 from .evaluation import PerceptionLogger, SafetyLogger, actor_center, actor_reference
 from .perception import LidarTargetPerception, LidarVehicleDetector, SensorDegradation, transform_points
-from .control import ActivePerceptionController
+from .control import ActivePerceptionController, Reacquisition
 from .safety import SafetyLayer
 from .tracking import make_tracker
 from .weather import apply_friction
@@ -865,7 +865,10 @@ class LidarActiveAgent(LidarTrackingAgent):
                  max_speed_kmh   cap for the planned speed (default 1.25 x target_speed_kmh,
                                  never above the road's speed limit)
                  max_stale       s without a measurement after which the track is not trusted
-                                 for planning and the ego cruises (default 1.0)
+                                 for planning (default 1.0)
+                 reacquire       {enabled: true, timeout: 10, gap_ref: 15, gain: 0.5}: after the
+                                 target is lost, chase its dead-reckoned position for up to
+                                 `timeout` s (av.control.Reacquisition) before cruising
                  enabled         false = log the plan but drive the cruise speed (debugging)
     """
 
@@ -875,6 +878,9 @@ class LidarActiveAgent(LidarTrackingAgent):
         self.ctrl_enabled = bool(c.pop("enabled", True))
         self.max_speed_kmh = c.pop("max_speed_kmh", None)
         self.max_stale = float(c.pop("max_stale", 1.0))
+        r = dict(c.pop("reacquire", None) or {})
+        self.reacquire_enabled = bool(r.pop("enabled", True))
+        self.reacquisition = Reacquisition(**r)
         self.ctrl_params = c
         self.ctrl_log = {}
         self.plan = None
@@ -889,6 +895,7 @@ class LidarActiveAgent(LidarTrackingAgent):
         self.controller = ActivePerceptionController(
             gap_fn=lambda r, v_obj: self.safety._v_for_gap(r - front_from_sensor, v_obj),
             accels=accels, **params)
+        self.reacquisition.reset()
 
     def _v_max(self):
         v = (self.max_speed_kmh / 3.6) if self.max_speed_kmh is not None else 1.25 * self.target_speed
@@ -899,15 +906,24 @@ class LidarActiveAgent(LidarTrackingAgent):
 
     def _cruise_speed(self, obs):
         est = self.estimate
+        t = obs["timestamp"]
         self.plan, self.ctrl_log = None, {"ctrl_mode": "cruise", "ctrl_v_cmd": self.target_speed}
-        if est is None or est.time_since_update > self.max_stale:
-            return self.target_speed
         M = self._sensor_to_world(obs)
         sensor_xy = M[:2, 3]
+        if est is None or est.time_since_update > self.max_stale:
+            # target lost: chase where it should be for a while, then cruise
+            v = self.reacquisition.step(t, obs["ego"]["speed"], self._v_max()) if self.reacquire_enabled else None
+            if v is None:
+                return self.target_speed
+            self.ctrl_log = {"ctrl_mode": "reacquire", "ctrl_v_cmd": v, "ctrl_range_end": self.reacquisition.gap}
+            self.info["active"] = f"REACQUIRE {v * 3.6:.0f} km/h  gap ~{self.reacquisition.gap:.0f} m"
+            return v if self.ctrl_enabled else self.target_speed
         rel = est.position - sensor_xy
         fwd = M[:2, 0]
         if float(rel @ fwd) < 0:                     # target behind the sensor: nothing to do
             return self.target_speed
+        if est.time_since_update <= 0.5:
+            self.reacquisition.observe(t, float(np.linalg.norm(rel)), float(np.linalg.norm(est.velocity)))
         route = list(self.route)[:60]
         if len(route) < 2:
             return self.target_speed
