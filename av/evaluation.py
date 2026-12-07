@@ -40,6 +40,8 @@ FIELDS = [
     "target_is_lead",
     # evaluation-only ground truth of the scripted lead vehicle (whatever is being tracked)
     "lead_alive", "lead_range", "lead_bearing_deg", "lead_in_fov", "lead_points", "lead_occluder",
+    # evaluation-only ego localization error (pose_noise condition)
+    "pose_err_x", "pose_err_y", "pose_err_yaw_deg",
     "target_id", "gt_ref", "gt_x", "gt_y", "gt_cx", "gt_cy", "gt_length", "gt_vx", "gt_vy", "gt_speed", "gt_sx", "gt_sy", "gt_range", "gt_bearing_deg",
     "status", "detected", "new_target",
     "z_x", "z_y", "z_sx", "z_sy", "raw_x", "raw_y",

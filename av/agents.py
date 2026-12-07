@@ -11,6 +11,7 @@ import numpy as np
 
 import carla
 
+from .localization import PoseNoise
 from .evaluation import PerceptionLogger, SafetyLogger, actor_center, actor_reference
 from .perception import LidarTargetPerception, LidarVehicleDetector, SensorDegradation, transform_points
 from .control import ActivePerceptionController, Reacquisition
@@ -556,10 +557,15 @@ class LidarTrackingAgent(SafeWaypointAgent):
       An entry may also carry `perception` (merged over the main perception params, e.g.
       {degradation: {level: high}}) and `name`. Only the main pipeline drives the HUD and
       self.estimate.
+    - pose_noise: optional {position_std: 0.3, heading_std_deg: 1.0, tau: 5.0} ego localization
+      error (av/localization.py). The target pipelines and the active controller then use an
+      estimated ego pose and the tracker's R includes the resulting error; map lookups, the
+      safety layer and the evaluation keep the true pose.
     """
 
     def __init__(self, perception=None, tracker=None, lead_vehicle=None, on_road_only=True,
-                 log_dir="runs", log=True, route_length=1500, shadow_trackers=None, **kwargs):
+                 log_dir="runs", log=True, route_length=1500, shadow_trackers=None, pose_noise=None,
+                 **kwargs):
         super().__init__(**kwargs)
         self.perception_params = perception or {}
         self.tracker_params = dict(tracker or {})
@@ -571,6 +577,7 @@ class LidarTrackingAgent(SafeWaypointAgent):
         self.log_dir, self.log_enabled = log_dir, log
         self.route_length = int(route_length)
         self.shadow_params = [dict(p) for p in (shadow_trackers or [])]
+        self.pose_params = dict(pose_noise) if pose_noise else None
         self.pipelines = []
 
     def setup(self, env):
@@ -586,6 +593,11 @@ class LidarTrackingAgent(SafeWaypointAgent):
         self.pipelines = []
         stamp = time.strftime("%Y%m%d-%H%M%S")
         names = set()
+        self.pose_noise = None
+        if self.pose_params and self.pose_params.get("enabled", True):
+            self.pose_noise = PoseNoise(seed=env.cfg.get("seed"), **self.pose_params)
+            print(f"[lidar_tracking] ego pose noise: {self.pose_params}")
+        self._M_est = None
         for i, tparams in enumerate([self.tracker_params] + self.shadow_params):
             tp = dict(tparams)
             label = tp.pop("name", None)
@@ -597,8 +609,13 @@ class LidarTrackingAgent(SafeWaypointAgent):
                 perception_params, mount_height=mount.get("z", 0.0), seed=env.cfg.get("seed"))
             tp.pop("init_velocity", None)
             tp.setdefault("model", "ctrv")
-            # the filter must know about injected noise (none at the default level)
-            tp.setdefault("extra_cov", perception.degradation.covariance)
+            # the filter must know about injected noise (none at the default level) and about
+            # the ego pose error (none unless pose_noise is set)
+            if self.pose_noise is not None:
+                deg, pose = perception.degradation, self.pose_noise
+                tp.setdefault("extra_cov", lambda z, sxy, d=deg, p=pose: d.covariance(z, sxy) + p.covariance(z, sxy))
+            else:
+                tp.setdefault("extra_cov", perception.degradation.covariance)
             tracker = make_tracker(tp)
             name = "perception.csv" if i == 0 else f"perception_{label or tracker.model}.csv"
             if name in names:
@@ -775,9 +792,12 @@ class LidarTrackingAgent(SafeWaypointAgent):
         pts = obs["sensors"].get(self.lidar_sensor)
         M = self._sensor_to_world(obs)
         t = obs["timestamp"]
+        # the target pipeline places detections with the estimated ego pose (exact by default)
+        M_est = self.pose_noise.perturb(M, t) if self.pose_noise is not None else M
+        self._M_est = M_est
         # 1. perception + tracking (independent of this tick's control)
         for i, pipe in enumerate(self.pipelines):
-            self._pipeline_track(pipe, pts, M, t, obs, verbose=(i == 0))
+            self._pipeline_track(pipe, pts, M_est, t, obs, verbose=(i == 0))
         main = self.pipelines[0]
         self.measurement, self.estimate, self.target_actor = main.m, main.est, main.target_actor
         # 2. control: waypoint following limited by the safety layer
@@ -787,6 +807,10 @@ class LidarTrackingAgent(SafeWaypointAgent):
         extra = {"ego_aeb": int(bool(dec and dec.emergency)), "ego_red_light": int(self._red_light())}
         if self.log_enabled:
             extra.update(self._lead_ground_truth(pts, M))
+        if self.pose_noise is not None:
+            dx, dy, dpsi = self.pose_noise.err
+            extra.update(pose_err_x=round(float(dx), 3), pose_err_y=round(float(dy), 3),
+                         pose_err_yaw_deg=round(math.degrees(float(dpsi)), 3))
         for pipe in self.pipelines:
             self._pipeline_log(pipe, obs, M, extra)
         if self.safety_logger is not None:
@@ -908,7 +932,8 @@ class LidarActiveAgent(LidarTrackingAgent):
         est = self.estimate
         t = obs["timestamp"]
         self.plan, self.ctrl_log = None, {"ctrl_mode": "cruise", "ctrl_v_cmd": self.target_speed}
-        M = self._sensor_to_world(obs)
+        # the track lives in the frame of the estimated ego pose: plan from there too
+        M = self._M_est if getattr(self, "_M_est", None) is not None else self._sensor_to_world(obs)
         sensor_xy = M[:2, 3]
         if est is None or est.time_since_update > self.max_stale:
             # target lost: chase where it should be for a while, then cruise
