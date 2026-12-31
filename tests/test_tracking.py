@@ -7,14 +7,13 @@ from av.perception import LidarTargetPerception, LidarVehicleDetector
 from av.tracking import KalmanTracker
 
 DT = 0.05
-# Simple range/bearing noise (no range growth): these tests check the filter math and gating.
+# Simple noise: tests check filter math and gating
 SIMPLE_R = dict(sigma_radial=0.15, sigma_bearing=0.025, sigma_tangential=0.0,
                 radial_growth=0.0, tangential_growth=0.0)
 
 
 def simulate_cv(rng, tracker, n=400, accel_std=2.0, v0=(8.0, 1.0), sensor=lambda k: (0.0, 0.0),
                 start=(15.0, 3.0), miss=lambda k: False):
-    """Truth follows the filter's own model; measurements are drawn from the filter's own R."""
     x = np.array([*start, *v0], dtype=float)
     Q = KalmanTracker(accel_std=accel_std).Q(DT)          # truth process noise, continuous model
     out = []
@@ -31,7 +30,6 @@ def simulate_cv(rng, tracker, n=400, accel_std=2.0, v0=(8.0, 1.0), sensor=lambda
 
 
 def test_consistent_on_matched_model():
-    """When reality follows the model, the average NEES must be ~4 (chi-square, 4 dof)."""
     rng = np.random.default_rng(0)
     nees, nis = [], []
     for run in range(30):
@@ -93,7 +91,7 @@ def test_gate_rejects_outlier_then_recovers_from_divergence():
     est = kf.step(20 * DT, np.array([40.0, 5.0]), sensor_xy=(0, 0))   # 5 m sideways jump
     assert est.rejected and not est.updated and est.nis > 13.8
     assert abs(est.x[1]) < 0.1                                         # ignored
-    # the target really did jump (e.g. a different car): after 3 rejections the track restarts
+    # Real jump: track restarts after 3 rejections
     for k in (21, 22):
         est = kf.step(k * DT, np.array([20.0 + 10.0 * k * DT, 5.0]), sensor_xy=(0, 0))
     assert est.initialized and est.updated and abs(est.x[1] - 5.0) < 1e-9
@@ -109,8 +107,6 @@ def test_no_track_until_first_measurement_and_velocity_prior():
 
 
 def test_perception_and_filter_on_raycast_lead_vehicle():
-    """Full chain on ray-cast sweeps: lead brakes from 12 to 6 m/s while the ego holds 10 m/s.
-    The filter must track the rear face and its velocity, through a 1 s occlusion."""
     from test_perception import MOUNT, raycast_sweep
     rng = np.random.default_rng(3)
     per = LidarTargetPerception(LidarVehicleDetector(mount_height=MOUNT))

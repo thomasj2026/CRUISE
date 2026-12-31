@@ -19,8 +19,6 @@ def straight(n=60, spacing=2.0):
 
 
 def steady_estimate(tracker, r, v):
-    """Run the tracker on noiseless measurements of a target r m ahead (both at speed v) to get
-    a realistic steady-state covariance."""
     tracker.reset()
     est = None
     for k in range(60):
@@ -44,7 +42,6 @@ def test_detection_probability_falls_off_with_range():
 
 
 def test_closer_target_gives_lower_predicted_uncertainty():
-    """The surrogate must reproduce what the logs show: far targets are tracked worse."""
     tr = make_tracker({"model": "cv"})
     c = controller(accels=[0.0])
     traces = []
@@ -56,7 +53,6 @@ def test_closer_target_gives_lower_predicted_uncertainty():
 
 
 def test_closes_in_on_a_target_drifting_out_of_range():
-    """Target 24 m ahead at the ego's speed: a little faster brings it back where it is seen."""
     tr = make_tracker({"model": "cv"})
     est = steady_estimate(tr, 24.0, 7.0)
     p = controller().plan(est, tr.R_for, tr.accel_std, (0, 0), 7.0, straight(), v_ref=7.0, v_max=9.0)
@@ -72,8 +68,6 @@ def test_holds_cruise_when_the_target_is_already_well_observed():
 
 
 def test_never_plans_inside_the_safe_following_distance():
-    """Target 9 m ahead, slower than the ego: closing in would look good for perception, but
-    the gap rule forbids it."""
     tr = make_tracker({"model": "cv"})
     est = steady_estimate(tr, 9.0, 5.0)
     est.x[2] = 3.0
@@ -82,7 +76,6 @@ def test_never_plans_inside_the_safe_following_distance():
 
 
 def test_injected_dropout_is_taken_into_account():
-    """With 60% dropout the target needs to be closer for the same uncertainty."""
     tr = make_tracker({"model": "cv"})
     est = steady_estimate(tr, 18.0, 7.0)
     args = (est, tr.R_for, tr.accel_std, (0, 0), 7.0, straight())
@@ -113,10 +106,6 @@ def test_fast_enough_for_20_hz():
 
 
 def test_limited_fov_keeps_the_target_in_view_through_a_turn():
-    """Ego about to turn right (route bends 90 deg 10 m ahead); the target continues straight on
-    a parallel road segment ahead-left. With a 360 deg sensor the turn is irrelevant; with a
-    90 deg forward FOV the target leaves the view once the ego turns, so the plan predicts
-    higher uncertainty and prefers to slow down (stay pointed at the target longer)."""
     from av.perception import SensorDegradation
     path = [[2.0 * i, 0.0] for i in range(1, 6)] + [[10.0, -2.0 * i] for i in range(1, 40)]
     path = np.array(path)

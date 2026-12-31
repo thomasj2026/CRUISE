@@ -7,9 +7,7 @@ import numpy as np
 from .tracking import KalmanTracker
 
 
-# ------------------------------------------------------------------
 # Geometry
-# ------------------------------------------------------------------
 def path_arclength(path_xy):
     path_xy = np.asarray(path_xy, dtype=float)
     seg = np.linalg.norm(np.diff(path_xy, axis=0), axis=1)
@@ -17,8 +15,6 @@ def path_arclength(path_xy):
 
 
 def project_to_path(points_xy, path_xy, s=None):
-    """Project points onto a polyline. Returns (s_along, lateral_distance, segment_index, frac).
-    Points beyond the ends are projected onto the end segments (s may be < 0 or > length)."""
     P = np.asarray(points_xy, dtype=float).reshape(-1, 2)
     A = np.asarray(path_xy, dtype=float)
     if s is None:
@@ -47,7 +43,6 @@ def project_to_path(points_xy, path_xy, s=None):
 
 
 def travel_time(distance, v0, v_max, accel=2.0):
-    """Time to cover `distance` starting at v0, accelerating at `accel` up to v_max."""
     if distance <= 0:
         return 0.0
     v0 = max(v0, 0.0)
@@ -58,16 +53,14 @@ def travel_time(distance, v0, v_max, accel=2.0):
     return (v_max - v0) / accel + (distance - d_acc) / v_max
 
 
-# ------------------------------------------------------------------
-# Multi-object tracking of all detected vehicles (for the safety layer only)
-# ------------------------------------------------------------------
+# Multi-object tracking for the safety layer
 @dataclass
 class ObjectTrack:
     id: int
     kf: KalmanTracker
     hits: int = 1
     t_last: float = 0.0
-    length: float = 4.6        # largest observed size, m (a bus stays a bus when seen end-on)
+    length: float = 4.6        # Largest observed size, m
     width: float = 1.9
 
     @property
@@ -84,14 +77,10 @@ class ObjectTrack:
 
     @property
     def velocity_std(self):
-        """sqrt of the velocity covariance trace, m/s."""
         return float(math.sqrt(max(self.kf.P[2, 2] + self.kf.P[3, 3], 0.0)))
 
 
 class ObjectTracker:
-    """Constant-velocity Kalman tracks for every vehicle detection, greedy nearest-neighbour
-    association in the world frame. A track is confirmed after 4 hits (only then is its velocity
-    used) and deleted after max_age s without a detection."""
 
     def __init__(self, gate=2.5, gate_growth=4.0, max_age=1.0, accel_std=3.0):
         self.gate, self.gate_growth, self.max_age = float(gate), float(gate_growth), float(max_age)
@@ -103,7 +92,6 @@ class ObjectTracker:
         self.tracks, self._next_id = [], 0
 
     def step(self, t, detections_xy, sensor_xy, sizes=None):
-        """detections_xy: (K, 2) world positions; sizes: optional (K, 2) observed (length, width)."""
         Z = np.asarray(detections_xy, dtype=float).reshape(-1, 2)
         S = None if sizes is None else np.asarray(sizes, dtype=float).reshape(-1, 2)
         for tr in self.tracks:
@@ -140,15 +128,13 @@ class ObjectTracker:
         return self.tracks
 
 
-# ------------------------------------------------------------------
 # Safety layer
-# ------------------------------------------------------------------
 @dataclass
 class Conflict:
     track_id: int
     track_xy: np.ndarray
     track_v: np.ndarray
-    s_ego: float              # arc length of the conflict point along the ego path, m
+    s_ego: float              # Conflict point arc length on ego path, m
     t_ego: tuple              # (enter, leave) s
     t_obj: tuple              # (enter, leave) s
     point: np.ndarray
@@ -159,7 +145,7 @@ class SafetyDecision:
     v_allow: float
     emergency: bool = False
     reason: str = "clear"
-    obstacle_gap: Optional[float] = None        # m from the ego front to the nearest path obstacle
+    obstacle_gap: Optional[float] = None        # Ego front to nearest path obstacle, m
     obstacle_speed: Optional[float] = None      # its speed along the path, m/s
     conflicts: List[Conflict] = field(default_factory=list)
     yielding_to: Optional[int] = None
@@ -201,9 +187,8 @@ class SafetyLayer:
         self.objects.reset()
         self._yield_until, self._yield_s, self._yield_id = -math.inf, None, None
 
-    # --- speed from a stopping distance -------------------------------------------------
+    # Speed from stopping distance
     def _v_for_gap(self, gap, v_obj=0.0):
-        """Largest ego speed v with gap >= d_min + v t_react + v^2/(2 b_c) - v_obj^2/(2 b_obj)."""
         room = gap - self.d_min + max(v_obj, 0.0) ** 2 / (2 * self.b_object)
         if room <= 0:
             return 0.0
@@ -213,23 +198,10 @@ class SafetyLayer:
     def _v_to_stop_within(self, distance):
         return math.sqrt(2 * self.b_comfort * max(distance, 0.0))
 
-    # --- main entry -------------------------------------------------------------------------
+    # Main entry
     def step(self, t, ego_xy, ego_speed, path_xy, path_z=None, points_world=None,
              detections_xy=None, sensor_xy=None, detection_sizes=None,
              predict_paths: Optional[Callable] = None, v_target=None):
-        """
-        t              time, s
-        ego_xy         ego reference point (vehicle origin), world
-        ego_speed      m/s
-        path_xy        (N, 2) planned path starting at/near the ego, world, ~2 m spacing
-        path_z         (N,) road height along the path (filters out hills); None: use min_height
-                       relative to the lowest point given
-        points_world   (P, 3) LiDAR points in the world frame (ego points already removed)
-        detections_xy  (K, 2) vehicle detections, world
-        predict_paths  optional f(position, velocity, length) -> list of (M, 2) polylines that
-                       the object may follow (e.g. map lanes); default: a straight line
-        v_target       the speed the planner wants (used for the ego's arrival-time estimate)
-        """
         ego_xy = np.asarray(ego_xy, dtype=float)[:2]
         sensor_xy = ego_xy if sensor_xy is None else np.asarray(sensor_xy, dtype=float)[:2]
         path = np.vstack([ego_xy, np.asarray(path_xy, dtype=float)[:, :2]])
@@ -248,7 +220,7 @@ class SafetyLayer:
                                    sensor_xy, detection_sizes)
         dec = SafetyDecision(v_allow=math.inf)
 
-        # 1 + 2: obstacles on the path, with the speed of the matching vehicle track
+        # 1 + 2: path obstacles with matching track speed
         gap, v_obj = self._path_obstacle(points_world, path, s, pz, tracks)
         if gap is not None:
             dec.obstacle_gap, dec.obstacle_speed = gap, v_obj
@@ -261,13 +233,12 @@ class SafetyLayer:
                 dec.emergency, dec.reason, dec.v_allow = True, "emergency", 0.0
                 return dec
 
-        # caution: pass stopped large vehicles (buses, trucks) next to our path slowly; they pull
-        # out into the lane and hide whatever is in front of them
+        # Caution: pass stopped buses/trucks slowly
         v = self._caution_speed(tracks, path, s)
         if v < dec.v_allow:
             dec.v_allow, dec.reason = v, "caution"
 
-        # 3: yield to vehicles whose predicted path crosses ours at the same time
+        # 3: yield to vehicles crossing our path at the same time
         conflicts = self._conflicts(tracks, path, s, ego_speed, v_target, predict_paths)
         dec.conflicts = conflicts
         stop_s = None
@@ -288,7 +259,7 @@ class SafetyLayer:
                     dec.v_allow, dec.reason, dec.yielding_to = v, "yield", self._yield_id
         return dec
 
-    # --- 1/2 -------------------------------------------------------------------------------
+    # 1/2
     def _path_obstacle(self, points_world, path, s, pz, tracks):
         if points_world is None or len(points_world) == 0:
             return None, 0.0
@@ -311,7 +282,7 @@ class SafetyLayer:
         order = np.sort(sp[inside])
         s_obs = float(order[self.min_points - 1])
         gap = s_obs - self.front_offset
-        # speed along the path of the vehicle track at that obstacle, if any
+        # Along-path speed of the track at this obstacle
         hit = P[inside][np.argsort(sp[inside])[self.min_points - 1], :2]
         v_obj = 0.0
         best = None
@@ -329,7 +300,7 @@ class SafetyLayer:
     def _caution_speed(self, tracks, path, s):
         v_allow = math.inf
         for tr in tracks:
-            # stopped or creeping (e.g. pulling out of a bus stop); a bus driving along is not a hazard
+            # Stopped or creeping large vehicle
             if not tr.confirmed or tr.length < self.large_length or np.hypot(*tr.velocity) > self.large_max_speed:
                 continue
             s0, lat, _, _ = project_to_path(tr.position[None], path, s)
@@ -341,7 +312,7 @@ class SafetyLayer:
             v_allow = min(v_allow, math.sqrt(self.pass_large_speed ** 2 + 2 * self.b_comfort * d))
         return v_allow
 
-    # --- 3 -----------------------------------------------------------------------------------
+    # 3
     def _conflicts(self, tracks, path, s, ego_speed, v_target, predict_paths):
         out = []
         if len(path) < 2:
@@ -352,11 +323,11 @@ class SafetyLayer:
                 continue
             p, v = tr.position, tr.velocity
             speed = float(np.hypot(*v))
-            # clearly moving: a parked car's reference point slides as we pass it
+            # Clearly moving (parked cars appear to slide)
             if speed < self.min_object_speed or speed < self.speed_sigma * tr.velocity_std:
                 continue
             s0, lat0, k0, _ = project_to_path(p[None], path, s)
-            # in our lane (ahead: the following check handles it; behind: their responsibility)
+            # Same lane: handled by the following check
             if lat0[0] < self.own_lane_lateral:
                 continue
             length = speed * self.horizon + self.conflict_radius
@@ -364,7 +335,7 @@ class SafetyLayer:
             near_field = (lat0[0] < self.near_field_lateral + tr.width / 2
                           and -tr.length < s0[0] < self.near_field_ahead)
             if not paths and speed < self.min_unmapped_speed and not near_field:
-                continue                 # far, not driving along a lane, slow: too uncertain
+                continue                 # Far, off-lane and slow: too uncertain
             if not paths:
                 n = max(2, int(length / 1.0) + 1)
                 paths = [p[None] + np.linspace(0.0, length, n)[:, None] * (v / speed)[None]]
@@ -383,13 +354,13 @@ class SafetyLayer:
         sq = path_arclength(q)
         s_e, lat, _, _ = project_to_path(q, path, s)
         length = self.object_length if length is None else length
-        # the track point is the object's centre: widen by how far its body reaches beyond a car's
+        # Widen by the body beyond a car's size
         radius = self.conflict_radius + max(0.0, ((width or 1.9) - 1.9) / 2)
         near = (lat < radius) & (s_e > 0.0) & (s_e < s[-1])
         if not near.any():
             return None
         i = int(np.argmax(near))
-        # object occupies the conflict zone from entering it until its tail has left it
+        # Occupied from entry until the tail leaves
         d_in = max(sq[i] - length / 2, 0.0)                   # its front reaches the zone
         exits = np.where(~near[i:])[0]
         d_out = sq[i + exits[0]] if len(exits) else sq[-1]

@@ -5,22 +5,19 @@ from typing import Callable, List, Optional
 import numpy as np
 
 
-# ------------------------------------------------------------------
 # Data types
-# ------------------------------------------------------------------
 @dataclass
 class Detection:
-    """One vehicle-like cluster. 2-D positions are (x, y) in the sensor frame unless noted."""
-    center: np.ndarray            # reference point (detector `reference`, default rear face), before degradation
+    center: np.ndarray            # Reference point (rear face) before degradation
     centroid: np.ndarray          # mean of the cluster's points
-    extent: np.ndarray            # observed (length, width) of the fitted box, length >= width
-    yaw: float                    # box long-axis angle in the sensor frame, rad (180 deg ambiguous)
+    extent: np.ndarray            # Observed (length, width), length >= width
+    yaw: float                    # Box long-axis angle, sensor frame, rad
     z_top: float                  # highest point above the ground, m
     num_points: int
-    measured: Optional[np.ndarray] = None   # center + injected noise (what the tracker sees)
+    measured: Optional[np.ndarray] = None   # Center + injected noise (tracker input)
     vehicle_center: Optional[np.ndarray] = None  # size-completed vehicle centre, sensor frame
     world: Optional[np.ndarray] = None      # `measured` in the world frame
-    center_world: Optional[np.ndarray] = None  # `center` in the world frame (noise-free detector output)
+    center_world: Optional[np.ndarray] = None  # Noise-free center, world frame
 
     @property
     def range(self):
@@ -33,9 +30,8 @@ class Detection:
 
 @dataclass
 class Measurement:
-    """Result of one perception step for the tracked target."""
     t: float
-    z: Optional[np.ndarray] = None          # (2,) world-frame target position, None if not observed
+    z: Optional[np.ndarray] = None          # World-frame target position or None
     z_sensor: Optional[np.ndarray] = None   # (2,) same, in the sensor frame
     detection: Optional[Detection] = None   # the associated detection
     acquired: bool = False                  # a target is currently being followed
@@ -48,11 +44,8 @@ class Measurement:
         return self.z is not None
 
 
-# ------------------------------------------------------------------
 # Geometry helpers
-# ------------------------------------------------------------------
 def transform_points(matrix, xy, z=0.0):
-    """Apply a 4x4 homogeneous transform to (N, 2) or (2,) points. Returns the same shape."""
     xy = np.asarray(xy, dtype=float)
     single = xy.ndim == 1
     pts = np.atleast_2d(xy)
@@ -62,7 +55,6 @@ def transform_points(matrix, xy, z=0.0):
 
 
 def _grid_components(xy, cell):
-    """Label points by 8-connected occupied cells of a BEV grid. Returns (labels, n_clusters)."""
     keys = np.floor(xy / cell).astype(np.int64)
     cells, inv = np.unique(keys, axis=0, return_inverse=True)
     inv = inv.reshape(-1)
@@ -93,15 +85,6 @@ _FIT_V = np.stack([-np.sin(_FIT_ANGLES), np.cos(_FIT_ANGLES)])
 
 
 def fit_box(xy, d0=0.05):
-    """Rectangle fit for a partially visible vehicle (L-shape fitting, closeness criterion).
-
-    For each candidate heading, every point is scored by how close it lies to the nearest box
-    edge; the heading whose box edges hug the points best wins. Unlike a minimum-area fit this is
-    not fooled by L-shaped views, whose diagonal box has the same area as the true one.
-    (Zhang et al., "Efficient L-Shape Fitting for Vehicle Detection Using Laser Scanners", 2017.)
-
-    Returns (box_center (2,), long_axis (2,), short_axis (2,), length, width).
-    """
     c = xy.mean(axis=0)
     d = xy - c
     pu, pv = d @ _FIT_U, d @ _FIT_V                                   # (N, A)
@@ -123,33 +106,13 @@ _MERGE_V = _FIT_V[:, ::5]
 
 
 def fits_footprint(xy, max_length, max_width):
-    """Is there a heading at which all points fit in a max_length x max_width rectangle?"""
     pu, pv = xy @ _MERGE_U, xy @ _MERGE_V
     lu, lv = np.ptp(pu, axis=0), np.ptp(pv, axis=0)
     return bool(np.any(((lu <= max_length) & (lv <= max_width)) | ((lv <= max_length) & (lu <= max_width))))
 
 
-# ------------------------------------------------------------------
 # 1. Detection
-# ------------------------------------------------------------------
 class LidarVehicleDetector:
-    """Find vehicle-sized objects in one LiDAR sweep.
-
-    Ground removal assumes locally flat road: a point is kept if its height above the ground
-    plane under the car (z + mount_height) lies in (ground_clearance, max_height).
-
-    reference: which point of the vehicle is reported as Detection.center (the measurement)
-      "rear"      centre of the vehicle's end face nearest the sensor, i.e. the rear bumper of a
-                  car ahead (default). Measured directly, so it has no vehicle-size bias; it is
-                  also the point that defines the following gap.
-      "center"    vehicle centre: the fitted box pushed away from the sensor to the nominal
-                  vehicle size. Biased by (true length - nominal_length) / 2 for each car.
-      "bbox"      centre of the box around the visible points (biased towards the sensor)
-      "centroid"  mean of the visible points (biased towards the sensor)
-
-    Fragments of one car (e.g. separate roof stripes when the LiDAR is mounted above roof height)
-    are merged when their union still fits a vehicle footprint; see _merge_fragments.
-    """
 
     def __init__(self, mount_height=2.5, ground_clearance=0.3, max_height=4.0, max_range=50.0,
                  ego_half_length=2.6, ego_half_width=1.2, cell_size=0.5, min_points=5,
@@ -175,7 +138,6 @@ class LidarVehicleDetector:
         self.merge_gap, self.merge_max_length = float(merge_gap), float(merge_max_length)
 
     def filter_points(self, points):
-        """(N, >=3) sweep -> (M, 3) points that are above the ground, off the ego car and in range."""
         if points is None or len(points) == 0:
             return np.zeros((0, 3))
         p = np.asarray(points, dtype=float)[:, :3]
@@ -203,17 +165,6 @@ class LidarVehicleDetector:
         return dets
 
     def _merge_fragments(self, groups):
-        """Join clusters that are pieces of one vehicle.
-
-        A LiDAR mounted above roof height sees a nearby car as its near face plus separate stripes
-        on the roof, one per laser ring, often more than a grid cell apart. Without merging each
-        stripe becomes a phantom vehicle behind the real one. Two clusters are merged when they are
-        within merge_gap of each other and their union still fits a single vehicle footprint
-        (length <= merge_max_length, width <= max_width).
-
-        Only clusters with at least 2 points act as seeds that absorb neighbours, and candidates
-        are pre-filtered with vectorized bounding-box tests, so scattered clutter stays cheap.
-        """
         groups = list(groups)
         if len(groups) < 2:
             return groups
@@ -264,17 +215,7 @@ class LidarVehicleDetector:
                          z_top=z_top, num_points=len(cp), vehicle_center=vehicle_center)
 
     def _complete(self, box_c, u, v, length, width):
-        """Returns (vehicle_center, near_face, length_axis).
-
-        vehicle_center  box pushed away from the sensor until it has the nominal vehicle size
-        near_face       centre of the vehicle's end face nearest the sensor: along the length
-                        axis it is the observed box edge (measured directly, no size assumption);
-                        across it, the completed centre line
-        """
-        # Which box axis is the car's length? An assignment is possible only if the observed
-        # extents fit inside the nominal car. Rear face + a roof stripe can look like a ~2 x 1.6 m
-        # blob that fits either way; then assume the car is parallel to `heading_hint`
-        # (sensor frame, default: same direction as the ego), the usual case for traffic ahead.
+        # Pick the box's long axis; if ambiguous, align with heading_hint
         def fits(observed, nom):
             return observed <= 1.15 * nom + 0.3
         along_u = fits(length, self.nominal_length) and fits(width, self.nominal_width)
@@ -287,7 +228,6 @@ class LidarVehicleDetector:
             (a, obs_a), (b, obs_b) = (v, width), (u, length)
 
         def push(axis, observed, nom):
-            """Shift towards the unseen side, which faces away from the sensor."""
             sign = 1.0 if float(axis @ box_c) >= 0.0 else -1.0
             return sign * axis * max(0.0, nom - observed) / 2.0, sign
 
@@ -298,40 +238,8 @@ class LidarVehicleDetector:
         return vehicle_center, near_face, a
 
 
-# ------------------------------------------------------------------
-# 2. Degradation (simulated sensing limits on top of CARLA's own LiDAR model)
-# ------------------------------------------------------------------
+# 2. Degradation (simulated sensing limits)
 class SensorDegradation:
-    """Simulated sensing limits and noise, applied to detections on top of CARLA's own LiDAR.
-
-    Limits:      fov_deg, max_range (hard cut-offs).
-    Misses:      dropout_prob            independent chance a detection is lost each tick
-                 detect_range50, detect_width
-                                         range-dependent detection probability, a logistic
-                                         p(r) = 1 / (1 + exp((r - detect_range50) / detect_width));
-                                         detect_range50: 0 turns a preset's falloff off
-                 burst_rate, burst_duration
-                                         bursty outages (two-state Gilbert-Elliott channel): an
-                                         outage starts at burst_rate per second and lasts
-                                         burst_duration s on average; during it every detection
-                                         is lost (e.g. spray, glare, an occluding truck)
-    Noise:       position_std            isotropic Gaussian, m
-                 radial_std              along the line of sight, m
-                 bearing_std             across it, rad (so the noise grows with range)
-    level:       none | low | medium | high, a preset of the above (NOISE_LEVELS); any parameter
-                 given explicitly overrides the preset.
-    weather:     dict of the same effects from the environment (av/weather.py), stacked on top:
-                 noise stds add in quadrature, dropouts and range falloffs multiply, outage
-                 rates add. So a noise level and a weather condition combine instead of one
-                 replacing the other.
-
-    detection_probability(r, bearing) is the FOV model used for planning: 0 outside fov_deg or
-    beyond max_range, else (1 - dropout) times the range falloffs (outages not included).
-
-    covariance(z, sensor_xy) is the covariance of the injected position noise for a measurement:
-    pass it to the tracker (extra_cov) so the filter knows about it. All randomness comes from
-    `seed` for repeatable trials. Defaults leave detections untouched.
-    """
 
     NOISE_LEVELS = {
         "none":   {},
@@ -362,7 +270,7 @@ class SensorDegradation:
         self.detect_width = pick("detect_width", detect_width, 2.0)
         self.burst_rate = pick("burst_rate", burst_rate, 0.0)
         self.burst_duration = pick("burst_duration", burst_duration, 1.0)
-        # range falloffs as a list, so the weather's can be stacked on the level's
+        # List so weather falloffs stack on the level's
         self.falloffs = [] if self.detect_range50 is None else [(self.detect_range50, self.detect_width)]
         self.weather = dict(weather or {})
         if self.weather:
@@ -383,14 +291,13 @@ class SensorDegradation:
             self.falloffs.append((float(w["detect_range50"]), float(w.get("detect_width", 2.0))))
         rate = float(w.get("burst_rate", 0.0))
         if rate > 0:
-            # combined outage channel: rates add, mean duration weighted by rate
+            # Combine outage channels: rates add, durations rate-weighted
             dur = float(w.get("burst_duration", 1.0))
             total = self.burst_rate + rate
             self.burst_duration = (self.burst_rate * self.burst_duration + rate * dur) / total
             self.burst_rate = total
 
     def visible(self, xy):
-        """Is a sensor-frame point inside the simulated FOV and range?"""
         r = math.hypot(xy[0], xy[1])
         if self.max_range is not None and r > self.max_range:
             return False
@@ -399,7 +306,6 @@ class SensorDegradation:
         return True
 
     def in_fov(self, r, bearing=None):
-        """Inside max_range and, if a bearing (rad, sensor frame, 0 = ahead) is given, fov_deg."""
         if self.max_range is not None and r > self.max_range:
             return False
         if bearing is not None and self.fov_deg < 360.0 and abs(math.degrees(bearing)) > self.fov_deg / 2:
@@ -407,9 +313,6 @@ class SensorDegradation:
         return True
 
     def detection_probability(self, r, bearing=None):
-        """Probability that a vehicle at range r (m) and bearing (rad, sensor frame; None: not
-        checked) is detected: the FOV / range limits, dropout and range falloffs (outages, which
-        come in bursts, are not included)."""
         if not self.in_fov(r, bearing):
             return 0.0
         p = 1.0 - self.dropout_prob
@@ -418,12 +321,10 @@ class SensorDegradation:
         return p
 
     def noise_std(self, r):
-        """(radial, tangential) std of the injected position noise at range r, m."""
         return (math.hypot(self.position_std, self.radial_std),
                 math.hypot(self.position_std, r * self.bearing_std))
 
     def covariance(self, z, sensor_xy):
-        """2x2 world-frame covariance of the injected noise for a measurement z seen from sensor_xy."""
         los = np.asarray(z, dtype=float)[:2] - np.asarray(sensor_xy, dtype=float)[:2]
         r = float(np.hypot(*los))
         sr, st = self.noise_std(r)
@@ -434,7 +335,6 @@ class SensorDegradation:
         return rot @ np.diag([sr ** 2, st ** 2]) @ rot.T
 
     def _update_burst(self, t):
-        """Advance the outage channel to time t (continuous-time two-state Markov chain)."""
         if self.burst_rate <= 0.0:
             return
         dt = 0.05 if (t is None or self._t is None) else max(0.0, t - self._t)
@@ -468,23 +368,8 @@ class SensorDegradation:
         return out
 
 
-# ------------------------------------------------------------------
 # 3. Target selection and association
-# ------------------------------------------------------------------
 class TargetAssociator:
-    """Pick one target and follow it between ticks.
-
-    Acquisition: the nearest detection in a corridor ahead of the ego (sensor frame:
-    acquire_min_x < x < acquire_max_x, |y| < acquire_half_width).
-    Association: nearest detection (world frame) to the predicted position, within a gate.
-    With a tracker prediction and its covariance (predicted_world, predicted_cov) the gate is
-    statistical: squared Mahalanobis distance through (predicted_cov + meas_std^2 I) below
-    chi2_gate, so it widens exactly as the tracker's uncertainty grows while the target is
-    missed; detections closer than min_gate are always admissible and none beyond max_gate.
-    Without a covariance the gate is a radius `gate` growing by gate_growth m/s while missed,
-    around the tracker's prediction or the associator's own constant-velocity guess.
-    After lost_timeout seconds without a measurement the target is dropped and re-acquired.
-    """
 
     def __init__(self, acquire_min_x=3.0, acquire_max_x=40.0, acquire_half_width=2.0,
                  gate=2.5, gate_growth=3.0, max_gate=8.0, lost_timeout=3.0, velocity_smoothing=0.3,
@@ -509,7 +394,6 @@ class TargetAssociator:
         return self.last_world + self.velocity * (t - self.last_t)
 
     def step(self, detections, t, predicted_world=None, predicted_cov=None):
-        """Returns (detection or None, new_target)."""
         new_target = False
         if self.acquired and t - self.last_t > self.lost_timeout:
             self.reset()
@@ -555,11 +439,8 @@ class TargetAssociator:
         return min(cands, key=lambda d: d.measured[0]) if cands else None
 
 
-# ------------------------------------------------------------------
 # Full pipeline
-# ------------------------------------------------------------------
 class LidarTargetPerception:
-    """detect -> degrade -> (optional filter) -> associate. One instance per run."""
 
     def __init__(self, detector=None, degradation=None, associator=None):
         self.detector = detector or LidarVehicleDetector()
@@ -568,7 +449,6 @@ class LidarTargetPerception:
 
     @classmethod
     def from_params(cls, params=None, mount_height=None, seed=None):
-        """Build from a config dict: {detector: {...}, degradation: {...}, association: {...}}."""
         params = params or {}
         det_p = dict(params.get("detector") or {})
         if mount_height is not None:
@@ -583,15 +463,6 @@ class LidarTargetPerception:
 
     def step(self, points, sensor_to_world, t, predicted_world=None, predicted_cov=None,
              detection_filter: Optional[Callable[[Detection], bool]] = None):
-        """Process one sweep.
-
-        points           (N, 4) LiDAR points in the sensor frame
-        sensor_to_world  4x4 matrix for this sweep
-        t                timestamp, s
-        predicted_world  optional (2,) tracker prediction used for gating
-        predicted_cov    optional (2, 2) covariance of that prediction (statistical gate)
-        detection_filter optional predicate on a Detection (world fields set), e.g. an on-road check
-        """
         M = np.asarray(sensor_to_world, dtype=float)
         raw = self.detector.detect(points)
         for d in raw:

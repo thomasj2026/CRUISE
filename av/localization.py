@@ -17,7 +17,6 @@ class PoseNoise:
         self._t = None
 
     def step(self, t):
-        """Advance the error to time t; returns [dx, dy, dpsi]."""
         sig = np.array([self.position_std, self.position_std, self.heading_std])
         if self.err is None:
             self.err = self.rng.normal(0.0, 1.0, 3) * sig        # start in steady state
@@ -29,11 +28,10 @@ class PoseNoise:
         return self.err
 
     def perturb(self, M, t):
-        """Sensor-to-world 4x4 matrix with the estimated (erroneous) ego pose."""
         if not self.enabled:
             return M
         dx, dy, dpsi = self.step(t)
-        # rotate about the sensor's position by dpsi, then shift by (dx, dy)
+        # Rotate about the sensor by dpsi, then shift by (dx, dy)
         c, s = math.cos(dpsi), math.sin(dpsi)
         Rz = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
         out = np.array(M, dtype=float).copy()
@@ -43,7 +41,6 @@ class PoseNoise:
         return out
 
     def covariance(self, z, sensor_xy):
-        """2x2 world-frame covariance of the measurement error caused by the pose error."""
         if not self.enabled:
             return np.zeros((2, 2))
         los = np.asarray(z, dtype=float)[:2] - np.asarray(sensor_xy, dtype=float)[:2]

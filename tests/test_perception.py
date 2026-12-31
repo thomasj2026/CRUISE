@@ -15,7 +15,6 @@ def ground(rng, n=3000, r=45.0):
 
 
 def car(cx, cy, yaw=0.0, length=4.6, width=1.9, height=1.5, step=0.12, rng=None):
-    """Points on the faces of a box car that a sensor at the origin can see."""
     u = np.array([math.cos(yaw), math.sin(yaw)])
     v = np.array([-u[1], u[0]])
     c = np.array([cx, cy])
@@ -54,7 +53,6 @@ def test_ego_self_hits_are_removed(rng):
 
 
 def near_face(cx, cy, yaw=0.0, length=4.6):
-    """Centre of the end face nearest the sensor at the origin (rear face of a car ahead)."""
     u = np.array([math.cos(yaw), math.sin(yaw)])
     a, b = np.array([cx, cy]) - u * length / 2, np.array([cx, cy]) + u * length / 2
     return a if np.linalg.norm(a) <= np.linalg.norm(b) else b
@@ -126,7 +124,6 @@ def test_degradation_fov_range_dropout_noise(rng):
 
 
 def test_pipeline_tracks_lead_and_ignores_neighbour(rng):
-    """Ego and lead drive +x at 10 m/s, a car in the next lane is closer; target must stay the lead."""
     per = LidarTargetPerception(LidarVehicleDetector(mount_height=MOUNT))
     ids = []
     for k in range(40):
@@ -165,9 +162,7 @@ def test_detection_filter_applied(rng):
     assert len(m.detections_raw) == 1 and m.detections == [] and not m.detected
 
 
-# ------------------------------------------------------------------
-# Ray-cast model of the config.yaml LiDAR (32 ch, -30..+10 deg, 10k points/sweep, 2.5 m mount)
-# ------------------------------------------------------------------
+# Ray-cast model of the config LiDAR
 def raycast_sweep(cars, rng, channels=32, upper=10.0, lower=-30.0, pts_per_sweep=10000, max_r=50.0):
     n_az = pts_per_sweep // channels
     elev = np.radians(np.linspace(lower, upper, channels))
@@ -194,8 +189,6 @@ def raycast_sweep(cars, rng, channels=32, upper=10.0, lower=-30.0, pts_per_sweep
 
 @pytest.mark.parametrize("r", [6.0, 9.0, 12.0, 15.0, 20.0, 25.0, 30.0])
 def test_raycast_car_ahead_single_accurate_detection(rng, r):
-    """Regression: roof stripes of a car below the sensor must not become phantom vehicles,
-    and a rear face + roof stripe blob must not be completed sideways."""
     for _ in range(5):
         dets = LidarVehicleDetector(mount_height=MOUNT).detect(raycast_sweep([(r, 0.0, 0.0, 4.6, 1.9, 1.5)], rng))
         assert len(dets) == 1, [(d.center, d.num_points) for d in dets]
@@ -213,7 +206,6 @@ def test_raycast_two_cars_in_queue_stay_separate(rng):
 
 @pytest.mark.parametrize("length", [3.9, 4.6, 5.2])
 def test_raycast_rear_face_has_no_vehicle_size_bias(rng, length):
-    """The rear face is measured directly; the completed centre is off by (length - 4.6) / 2."""
     rear_err, center_err = [], []
     for r in (10.0, 20.0, 30.0):
         for _ in range(4):

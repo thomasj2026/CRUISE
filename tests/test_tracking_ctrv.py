@@ -53,7 +53,6 @@ def test_motion_follows_a_circle_exactly():
 
 
 def arc_truth(n, speed, radius, turn_start, rng=None):
-    """Positions/velocities of a point driving straight, then turning (radius None: straight)."""
     th, p = 0.0, np.array([20.0, 0.0])
     out = []
     for k in range(n):
@@ -67,7 +66,6 @@ def arc_truth(n, speed, radius, turn_start, rng=None):
 
 
 def run_filter(kf, truth, rng, follow=18.0):
-    """Measurements from the filter's own R, ego `follow` m behind along the current heading."""
     errs, nees, rej = [], [], 0
     for k, (p, v, th) in enumerate(truth):
         sensor = p - follow * np.array([math.cos(th), math.sin(th)])
@@ -85,8 +83,6 @@ def run_filter(kf, truth, rng, follow=18.0):
 
 @pytest.mark.parametrize("radius,speed,vel_ratio", [(12.0, 7.0, 0.75), (50.0, 10.0, 1.0)])
 def test_ctrv_beats_cv_in_turns(radius, speed, vel_ratio):
-    """Both stay consistent through the turn; CTRV tracks the turning velocity better, clearly so
-    in a tight (12 m) turn."""
     ct, cv = [], []
     for seed in range(4):
         truth = arc_truth(240, speed, radius, turn_start=80)
@@ -100,8 +96,6 @@ def test_ctrv_beats_cv_in_turns(radius, speed, vel_ratio):
 
 
 def test_ctrv_on_straight_road_costs_no_more_than_a_turn_tolerant_cv():
-    """On a straight road CTRV must be as good as a CV filter loose enough to survive turns
-    (accel_std 4); the straight-only CV (accel_std 2) is tighter but breaks down in turns."""
     truth = arc_truth(240, 10.0, None, 0)
     ct, cv4 = [], []
     for seed in range(4):
@@ -113,7 +107,6 @@ def test_ctrv_on_straight_road_costs_no_more_than_a_turn_tolerant_cv():
 
 
 def test_ctrv_consistent_on_its_own_model():
-    """Truth driven by the CTRV model's own process noise: average NEES over the native 5-state ~ 5."""
     rng = np.random.default_rng(2)
     nees = []
     for _ in range(30):
@@ -133,7 +126,6 @@ def test_ctrv_consistent_on_its_own_model():
 
 
 def test_oncoming_target_flips_to_positive_speed():
-    """Prior says 'same way as the ego' (+x); the car actually drives towards us (-x)."""
     kf = CTRVTracker()
     est = None
     for k in range(60):
@@ -151,7 +143,6 @@ def test_heading_prior_overrides_velocity_direction():
 
 
 def test_stopped_target_does_not_drift():
-    """At standstill the course is unobservable: turn rate must decay, position must stay put."""
     rng = np.random.default_rng(4)
     kf = CTRVTracker()
     kf.step(0.0, np.array([15.0, 0.0]), sensor_xy=(0, 0), velocity_prior=(5.0, 0.0))
@@ -161,7 +152,7 @@ def test_stopped_target_does_not_drift():
         est = kf.step(k * DT, z, sensor_xy=(0, 0))
     assert est.speed < 0.5 and abs(est.yaw_rate) < 0.05
     assert np.linalg.norm(est.position - [15.0, 0.0]) < 0.1
-    # a long occlusion while stopped: the prediction must not run away
+    # Long occlusion while stopped: prediction must not run away
     assert np.linalg.norm(kf.predicted_position(200 * DT + 5.0) - [15.0, 0.0]) < 1.5
 
 
@@ -178,8 +169,6 @@ def test_estimate_conversion_and_factory():
 
 
 def test_full_chain_on_curved_road():
-    """Ray-cast LiDAR, ego following a lead around a 40 m radius curve: CTRV tracks the rear face
-    and velocity better than CV."""
     from av.perception import LidarTargetPerception, LidarVehicleDetector
     from test_perception import MOUNT, raycast_sweep
     results = {}
@@ -222,8 +211,6 @@ def test_full_chain_on_curved_road():
 
 
 def test_turn_rate_relaxes_and_is_physically_limited():
-    """Turns end: a coasting prediction must not drive in circles, and the filter must never
-    believe in a turn rate a car cannot drive (|omega| <= max_lateral_accel / v)."""
     kf = CTRVTracker()
     x = np.array([0.0, 0.0, 9.0, 0.0, 1.0])
     for _ in range(int(2.0 / DT)):
@@ -233,7 +220,7 @@ def test_turn_rate_relaxes_and_is_physically_limited():
     kf.x[4] = 1.48                                           # 85 deg/s at 9 m/s: 13 m/s^2 sideways
     kf._normalize()
     assert kf.x[4] == pytest.approx(9.0 / 9.0)               # clipped to 9 m/s^2 / 9 m/s
-    # a long coast after an overshooting turn-rate estimate stays near the straight-line path
+    # Long coast stays near the straight path
     kf.x[4] = 1.0
     start = kf.x.copy()
     for k in range(1, 61):                                   # 3 s without measurements

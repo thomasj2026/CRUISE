@@ -40,7 +40,7 @@ def test_noise_is_radial_tangential_and_matches_covariance(x, y):
     u = np.array([x, y]) / r
     assert np.std(errs @ u) == pytest.approx(math.hypot(0.1, 0.05), rel=0.05)
     assert np.std(errs @ [-u[1], u[0]]) == pytest.approx(math.hypot(r * 0.02, 0.05), rel=0.05)
-    # covariance() works in the world frame, from any sensor position
+    # covariance() works from any sensor position
     assert np.allclose(deg.covariance([x + 100, y - 50], [100.0, -50.0]), C)
 
 
@@ -60,9 +60,9 @@ def test_bursts_have_the_configured_rate_and_length():
     starts = np.sum((lost[1:] == 1) & (lost[:-1] == 0))
     mean_len = lost.sum() * DT / max(starts, 1)
     assert mean_len == pytest.approx(1.5, rel=0.15)
-    # fraction of time in an outage: rate * duration / (1 + rate * duration)
+    # Outage fraction = rd / (1 + rd)
     assert lost.mean() == pytest.approx(0.3 / 1.3, rel=0.15)
-    # misses come in runs, not independently: a miss is very likely followed by another
+    # Misses come in runs
     assert np.mean(lost[1:][lost[:-1] == 1]) > 0.9
 
 
@@ -74,8 +74,6 @@ def test_same_seed_same_degradation():
 
 
 def test_filter_stays_consistent_with_injected_noise():
-    """Noise-free detections + 'high' noise, and the tracker told via extra_cov: the filter's error
-    must match its covariance (NEES ~4), and be clearly worse than without injected noise."""
     nees, err = {}, {}
     for level in ("none", "high"):
         deg = SensorDegradation(level=level, detect_range50=0, burst_rate=0.0, dropout_prob=0.0, seed=4)
@@ -115,7 +113,7 @@ def test_weather_stacks_on_a_noise_level():
     assert deg.dropout_prob == pytest.approx(1 - 0.85 * 0.9)
     assert deg.radial_std == pytest.approx(math.hypot(0.15, 0.2))
     assert deg.burst_rate == pytest.approx(0.2) and deg.burst_duration == pytest.approx(1.5)
-    # both range falloffs apply: 0.5 at 20 m from the weather times ~0.92 from the level
+    # Weather and level falloffs multiply
     p = deg.detection_probability(20.0) / (1 - deg.dropout_prob)
     assert p == pytest.approx(0.5 / (1 + math.exp(-5.0 / 2.0)))
     # weather alone on a clean sensor

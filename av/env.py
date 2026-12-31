@@ -35,7 +35,7 @@ class CarlaEnv:
         if cfg.get("seed") is not None:
             self.tm.set_random_device_seed(int(cfg["seed"]))
 
-        # weather: visual (CARLA) + effects on the sensor and the vehicles (av/weather.py)
+        # Weather: visuals plus sensor and vehicle effects
         self.weather = resolve_weather(cfg.get("weather"))
         if cfg.get("weather"):
             self.world.set_weather(self.weather.carla_parameters())
@@ -48,17 +48,14 @@ class CarlaEnv:
         self.npc_ids = []
         self.frame = None
 
-    # ------------------------------------------------------------------
     # Public API
-    # ------------------------------------------------------------------
     def reset(self):
-        """(Re)spawn the ego vehicle, its sensors and NPC traffic. Returns the first observation."""
         self._destroy_actors()
         self._spawn_ego()
         self._spawn_sensors()
         self._spawn_traffic()
 
-        # Let the car settle onto the road, then discard spawn-time events.
+        # Let the car settle, then discard spawn events
         for _ in range(10):
             self._tick()
         for s in self.sensors.values():
@@ -67,7 +64,6 @@ class CarlaEnv:
         return self._observe()
 
     def step(self, control=None):
-        """Apply a control (or None to leave control to e.g. autopilot), advance one tick."""
         if control is not None:
             self.ego.apply_control(control)
         self._tick()
@@ -89,9 +85,7 @@ class CarlaEnv:
     def __exit__(self, *exc):
         self.close()
 
-    # ------------------------------------------------------------------
     # Internals
-    # ------------------------------------------------------------------
     def _load_world(self, town):
         world = self.client.get_world()
         if town and not world.get_map().name.endswith(town):

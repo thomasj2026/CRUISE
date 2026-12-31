@@ -7,8 +7,6 @@ from .safety import path_arclength
 
 
 def detection_probability(r, r50=25.0, width=4.0, p_max=1.0):
-    """Probability that the target is measured at range r (m). Logistic fit to the lead-vehicle
-    logs (Town03, 32-channel LiDAR): ~0.96 at 10-14 m, ~0.8 at 18-20 m, 50% at 25 m."""
     return p_max / (1.0 + math.exp((r - r50) / max(width, 1e-6)))
 
 
@@ -17,8 +15,8 @@ class ControlPlan:
     v_cmd: float                 # commanded speed, m/s
     accel: float                 # chosen candidate acceleration, m/s^2
     cost: float
-    mean_trace: float            # predicted mean trace(P_pos) over the horizon, m^2
-    range_end: float             # predicted range to the target at the end of the horizon, m
+    mean_trace: float            # Mean predicted tr(P_pos) over the horizon, m^2
+    range_end: float             # Predicted range at horizon end, m
     costs: dict = field(default_factory=dict)
 
 
@@ -30,23 +28,13 @@ class ActivePerceptionController:
         self.w_speed, self.w_accel, self.w_gap = float(w_speed), float(w_accel), float(w_gap)
         self.command_lead = float(command_lead)
         self.detect = dict(r50=float(detect_r50), width=float(detect_width), p_max=float(detect_pmax))
-        self.gap_fn = gap_fn          # optional f(range, v_target) -> max safe ego speed
+        self.gap_fn = gap_fn          # f(range, v_target) -> max safe speed
 
     def p_detect(self, r):
         return detection_probability(r, **self.detect)
 
     def plan(self, est, R_for, accel_std, ego_xy, ego_speed, path_xy, v_ref, v_max,
              p_detect_extra=None):
-        """
-        est          TrackEstimate of the target (x = [px, py, vx, vy], P 4x4)
-        R_for        f(z_world, sensor_xy) -> 2x2 measurement covariance (the tracker's model)
-        accel_std    the tracker's process noise (m/s^2, continuous white-noise acceleration)
-        ego_xy       ego (sensor) position now; path_xy: its route ahead, (N, 2)
-        v_ref        cruise speed the ego would otherwise drive; v_max: speed cap
-        p_detect_extra  optional f(r, bearing) multiplying p_d: the simulated sensing limits
-                        (SensorDegradation.detection_probability: FOV, max range, dropout, weather);
-                        bearing in rad in the sensor frame, 0 = straight ahead
-        """
         dt, n = self.dt, max(1, int(round(self.horizon / self.dt)))
         path = np.vstack([np.asarray(ego_xy, dtype=float)[:2], np.asarray(path_xy, dtype=float)[:, :2]])
         s_path = path_arclength(path)
@@ -81,9 +69,7 @@ class ActivePerceptionController:
             idx = np.clip(np.searchsorted(s_path, s, side="right") - 1, 0, len(seg_heading) - 1)
             bearing = np.arctan2(los[:, 1], los[:, 0]) - seg_heading[idx]
             bearing = (bearing + np.pi) % (2 * np.pi) - np.pi
-            # safety: a steep penalty on planned speeds the following distance does not allow
-            # (soft, so that when every candidate is too fast the least bad one, i.e. the
-            # hardest braking, wins; the safety layer enforces the hard limit downstream)
+            # Soft penalty on speeds the following gap does not allow
             excess = 0.0
             if self.gap_fn is not None:
                 allowed = np.array([self.gap_fn(g, v_tgt) for g in rng])
@@ -113,20 +99,6 @@ class ActivePerceptionController:
 
 
 class Reacquisition:
-    """
-    What the active agent does right after losing the target, instead of falling back to the
-    cruise speed (with which a lead faster than the cruise speed is never caught again).
-
-    The along-route gap to the lost target is dead-reckoned from the last good estimate,
-        g <- g + (v_target - v_ego) dt          (v_target: its last estimated speed)
-    and, while the target is estimated beyond gap_ref, the ego drives the speed that brings the
-    gap back to gap_ref,
-        v = clip(v_target + gain (g - gap_ref), 0, v_max)
-    for at most `timeout` s (the dead-reckoned gap is meaningless after that). It only ever
-    chases: a target lost close by (a missed detection, an occlusion) leaves the ego at its
-    cruise speed, with the safety layer keeping the distance. Traffic lights and the safety
-    layer still cap the speed downstream. No ground truth is used.
-    """
 
     def __init__(self, timeout=10.0, gap_ref=15.0, gain=0.5):
         self.timeout, self.gap_ref, self.gain = float(timeout), float(gap_ref), float(gain)
@@ -137,10 +109,9 @@ class Reacquisition:
         self.gap = None
         self.v_target = 0.0
         self._t = None
-        self._last = None          # (t, range, target speed) of the last good estimate
+        self._last = None          # (t, range, target speed) of last good estimate
 
     def observe(self, t, rng, v_target):
-        """Call every tick the target is tracked: remembers where it was."""
         self._last = (float(t), float(rng), float(v_target))
         self.t_lost = None
 
@@ -148,7 +119,6 @@ class Reacquisition:
         return self._last is not None and (self.t_lost is None or t - self.t_lost <= self.timeout)
 
     def step(self, t, v_ego, v_max):
-        """Speed command while the target is lost (None when there is nothing to chase)."""
         if self._last is None:
             return None
         if self.t_lost is None:                      # just lost: start from the last estimate

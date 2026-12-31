@@ -34,7 +34,6 @@ BINS = [0, 10, 15, 20, 25, 30, 60]
 
 
 def loss_breakdown(p):
-    """Share of ticks per reason (see the module docstring), or {} for older logs."""
     if "lead_range" not in p:
         return {}
     n = len(p["t"])

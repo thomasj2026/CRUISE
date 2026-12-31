@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 
-try:                      # optional, so the condition logic can be tested without CARLA
+try:                      # Optional, so tests run without CARLA
     import carla
 except ImportError:       # pragma: no cover
     carla = None
@@ -49,7 +49,6 @@ class WeatherCondition:
 
 
 def resolve(spec):
-    """Config value (None, a CARLA preset name, a condition name or a dict) -> WeatherCondition."""
     if spec is None:
         return WeatherCondition()
     if isinstance(spec, str):
@@ -76,7 +75,6 @@ def resolve(spec):
 
 
 def apply_friction(vehicle, factor):
-    """Scale the tyre friction of every wheel of a vehicle (CARLA physics)."""
     if vehicle is None or abs(factor - 1.0) < 1e-6:
         return
     pc = vehicle.get_physics_control()

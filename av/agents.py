@@ -41,7 +41,6 @@ class Agent:
         self.info = {}          # anything here is shown on the display HUD
 
     def setup(self, env):
-        """Called after every env.reset() with the fresh ego vehicle."""
         self.env = env
         self.vehicle = env.ego
         self.map = env.map
@@ -50,22 +49,18 @@ class Agent:
         raise NotImplementedError
 
     def close(self):
-        """Called once when the run ends (flush logs etc.)."""
+        pass
 
 
-# ------------------------------------------------------------------
 # Built-in agents
-# ------------------------------------------------------------------
 @register_agent("idle")
 class IdleAgent(Agent):
-    """Does nothing. Useful for checking sensors."""
     def run_step(self, obs):
         return carla.VehicleControl(throttle=0.0, brake=0.0)
 
 
 @register_agent("autopilot")
 class AutopilotAgent(Agent):
-    """Hands the car to CARLA's Traffic Manager. Handy for collecting sensor data."""
     def setup(self, env):
         super().setup(env)
         self.vehicle.set_autopilot(True, env.tm_port)
@@ -78,8 +73,6 @@ _TL_INDEX = {}
 
 
 def traffic_light_index(world):
-    """HD-map stop lines of every traffic light: {(road_id, lane_id): [(s, light), ...]}.
-    Cached per world (lights are static actors; their state is read live)."""
     key = world.id
     if key not in _TL_INDEX:
         idx = {}
@@ -93,18 +86,6 @@ def traffic_light_index(world):
 
 @register_agent("waypoint_follower")
 class WaypointFollowerAgent(Agent):
-    """
-    Baseline modular controller using ground-truth localization and the HD map:
-      - route:     random walk along map waypoints
-      - lateral:   pure pursuit
-      - longitudinal: PID on speed
-      - traffic lights (traffic_lights: lookahead): finds the next stop line on its route in the
-        HD map and brakes smoothly (b_light) to stop 1 m before it on red, and on yellow when it
-        can still stop with at most yellow_decel; past the line it clears the junction.
-        traffic_lights: trigger is the old behaviour (stop only inside CARLA's trigger volume,
-        too late to stop from speed, so cars rolled through red lights).
-    Swap any piece out for your own perception / planning / control.
-    """
 
     def __init__(self, target_speed_kmh=30.0, lookahead_gain=0.8, min_lookahead=5.0,
                  kp=0.6, ki=0.05, kd=0.02, waypoint_spacing=2.0, seed=None,
@@ -129,7 +110,7 @@ class WaypointFollowerAgent(Agent):
         self.wheelbase = 2.9
         wheels = self.vehicle.get_physics_control().wheels
         self.max_steer = math.radians(wheels[0].max_steer_angle) if wheels else math.radians(70.0)
-        # weather: plan gentler braking on a slippery road (av/weather.py)
+        # Slippery road: plan gentler braking
         self.decel_scale = getattr(getattr(env, "weather", None), "decel_scale", 1.0)
         self.b_light = self._b_light_dry * self.decel_scale
         self.yellow_decel = self._yellow_decel_dry * self.decel_scale
@@ -141,10 +122,10 @@ class WaypointFollowerAgent(Agent):
         self._front = bb.location.x + bb.extent.x
         self._light_stop = False
         self._prev_line = None
-        self._yellow_choice = None        # (light id, stop?) decided at the start of a yellow
+        self._yellow_choice = None        # (light id, stop?) decided at yellow onset
         self.red_light_violations = 0     # evaluation only: entered a junction on red
 
-    # --- planning ---------------------------------------------------
+    # Planning
     def _extend_route(self, n=60):
         if not self.route:
             loc = self.vehicle.get_location()
@@ -166,7 +147,7 @@ class WaypointFollowerAgent(Agent):
             else:
                 break
 
-    # --- control ----------------------------------------------------
+    # Control
     def _lateral(self, t, speed):
         ld = max(self.min_ld, self.k_ld * speed)
         target = self.route[-1].transform.location
@@ -193,14 +174,12 @@ class WaypointFollowerAgent(Agent):
         return 0.0, float(min(-u, 1.0))
 
     def _red_light(self):
-        """Is the car stopping (or stopped) for a traffic light this tick?"""
         if self.traffic_lights == "trigger":
             return (self.vehicle.is_at_traffic_light()
                     and self.vehicle.get_traffic_light_state() == carla.TrafficLightState.Red)
         return self._light_stop
 
     def _light_ahead(self, lookahead):
-        """(distance from the car to the next stop line on its route, m, light) or None."""
         loc = self.vehicle.get_location()
         prev, d = loc, 0.0
         for wp in self.route:
@@ -215,7 +194,6 @@ class WaypointFollowerAgent(Agent):
         return None
 
     def _light_limit(self, speed):
-        """Speed limit (m/s) from the traffic light ahead; sets self._light_stop."""
         self._light_stop = False
         hit = self._light_ahead(max(40.0, speed ** 2 / (2 * self.b_light) + 15.0))
         if hit is None:
@@ -226,10 +204,7 @@ class WaypointFollowerAgent(Agent):
         state = tl.get_state()
         stop = state == carla.TrafficLightState.Red
         if state == carla.TrafficLightState.Yellow:
-            # decide once per yellow phase and keep to it: stop if that is still comfortable.
-            # (Re-deciding every tick flipped a car that had started braking to "go" close to
-            # the line, when the remaining deceleration crept above yellow_decel, and it then
-            # crossed just after the light turned red.)
+            # Decide once per yellow phase so the choice cannot flip near the line
             if self._yellow_choice is None or self._yellow_choice[0] != tl.id:
                 self._yellow_choice = (tl.id, gap > 0 and speed ** 2 / (2 * gap) < self.yellow_decel)
             stop = self._yellow_choice[1]
@@ -241,7 +216,6 @@ class WaypointFollowerAgent(Agent):
         return math.sqrt(2 * self.b_light * max(gap, 0.0))
 
     def _check_violation(self):
-        """Evaluation only: did the front bumper cross a stop line on red this tick?"""
         hit = self._light_ahead(30.0)
         prev, self._prev_line = self._prev_line, hit
         if prev is None:
@@ -281,21 +255,14 @@ class WaypointFollowerAgent(Agent):
         return carla.VehicleControl(throttle=throttle, steer=steer, brake=brake)
 
     def _speed_limit(self, obs):
-        """(speed limit m/s, emergency brake) from a safety layer; none in the plain follower."""
         return math.inf, False
 
     def _cruise_speed(self, obs):
-        """Desired speed before traffic-light and safety limits: the fixed cruise speed here,
-        chosen by the active controller in LidarActiveAgent."""
         return self.target_speed
 
 
 @register_agent("lidar_aeb")
 class LidarAEBAgent(WaypointFollowerAgent):
-    """
-    Example of using a sensor in the loop: waypoint follower + automatic
-    emergency braking when LiDAR sees points in a corridor ahead of the car.
-    """
 
     def __init__(self, lidar_sensor="lidar", brake_distance=10.0, half_width=1.3,
                  z_min=-2.1, z_max=0.5, **kwargs):
@@ -303,7 +270,7 @@ class LidarAEBAgent(WaypointFollowerAgent):
         self.lidar_sensor = lidar_sensor
         self.brake_distance = brake_distance
         self.half_width = half_width
-        self.z_min, self.z_max = z_min, z_max   # relative to the LiDAR mount; z_min filters out the road
+        self.z_min, self.z_max = z_min, z_max   # Relative to LiDAR mount; z_min removes the road
 
     def run_step(self, obs):
         control = super().run_step(obs)
@@ -324,14 +291,6 @@ class LidarAEBAgent(WaypointFollowerAgent):
 
 @register_agent("safe_waypoint")
 class SafeWaypointAgent(WaypointFollowerAgent):
-    """
-    Waypoint follower with the safety layer (av/safety.py): keeps a safe following distance,
-    stops for obstacles on its route, yields to vehicles whose predicted path crosses its own at
-    the same time (e.g. oncoming traffic when turning left), and brakes in an emergency.
-    Uses only the LiDAR, the ego's own pose and the HD map.
-
-    params: lidar_sensor, safety: {enabled: true, <SafetyLayer arguments>}
-    """
 
     def __init__(self, lidar_sensor="lidar", safety=None, **kwargs):
         super().__init__(**kwargs)
@@ -339,7 +298,7 @@ class SafeWaypointAgent(WaypointFollowerAgent):
         sp = dict(safety or {})
         self.safety_enabled = bool(sp.pop("enabled", True))
         self.prediction_branches = int(sp.pop("prediction_branches", 6))
-        # any vehicle-sized-or-larger cluster matters for safety (buses, trucks), not just cars
+        # Any vehicle-sized or larger cluster matters for safety
         self.safety_detector_params = {"max_length": 16.0, "max_width": 3.6, "merge_max_length": 16.0,
                                        "reference": "center", **sp.pop("detector", {})}
         self.safety_params = sp
@@ -355,12 +314,12 @@ class SafeWaypointAgent(WaypointFollowerAgent):
         self.safety = SafetyLayer(front_offset=bb.location.x + bb.extent.x,
                                   rear_offset=bb.extent.x - bb.location.x,
                                   half_width=bb.extent.y, **self.safety_params)
-        # weather: everyone brakes less on a slippery road, so plan longer gaps
+        # Slippery road: plan longer gaps
         for k in ("b_comfort", "b_object", "b_emergency_trigger"):
             setattr(self.safety, k, getattr(self.safety, k) * self.decel_scale)
         self._safety_detector = LidarVehicleDetector(mount_height=mount.get("z", 0.0),
                                                      **self.safety_detector_params)
-        # weather degrades the safety layer's view of other vehicles too (misses, noise, outages)
+        # Weather also degrades the safety layer's view
         w_sensor = getattr(getattr(env, "weather", None), "sensor", None)
         self._safety_degradation = (SensorDegradation(weather=dict(w_sensor), seed=env.cfg.get("seed"))
                                     if w_sensor else None)
@@ -387,8 +346,7 @@ class SafeWaypointAgent(WaypointFollowerAgent):
                     c = np.asarray(c, dtype=float).copy()
                     c[:2] = c[:2] + (d.measured[:2] - d.center[:2])
                 c = transform_points(M, c)
-                # vehicles are on the road (incl. parking / shoulder lanes); poles, trees and
-                # walls are not, and their jittering clusters would look like slow movers
+                # Keep only on-road clusters (drops poles, trees, walls)
                 loc = carla.Location(x=float(c[0]), y=float(c[1]), z=z)
                 if self.map.get_waypoint(loc, project_to_road=False, lane_type=self._road_lanes) is None:
                     continue
@@ -413,9 +371,6 @@ class SafeWaypointAgent(WaypointFollowerAgent):
         return dec.v_allow, dec.emergency
 
     def _predict_paths(self, position, velocity, length):
-        """Map-based prediction: the lanes a vehicle at `position` moving with `velocity` can
-        follow for `length` m (every branch at junctions). None: not on a lane it drives along,
-        the safety layer then predicts a straight line."""
         loc = carla.Location(x=float(position[0]), y=float(position[1]),
                              z=self.vehicle.get_location().z)
         wp = self.map.get_waypoint(loc, project_to_road=True, lane_type=carla.LaneType.Driving)
@@ -445,7 +400,6 @@ class SafeWaypointAgent(WaypointFollowerAgent):
 
 
 def _deep_merge(base, override):
-    """Copy of dict `base` with `override` merged in recursively."""
     out = dict(base)
     for k, v in override.items():
         out[k] = _deep_merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
@@ -453,7 +407,6 @@ def _deep_merge(base, override):
 
 
 class _Pipeline:
-    """One perception association + tracker + logger chain of the lidar_tracking agent."""
     def __init__(self, perception, tracker, logger):
         self.perception, self.tracker, self.logger = perception, tracker, logger
         self.target_actor = None
@@ -461,13 +414,6 @@ class _Pipeline:
 
 
 class ScriptedLeadDriver(WaypointFollowerAgent):
-    """Drives the lead (target) vehicle along a given route; part of the scenario, not the ego.
-
-    Speed follows a slow sinusoid around speed_kmh (so the target accelerates and brakes), it stops
-    at red lights, and it uses CARLA ground truth for two scenario rules: brake for a vehicle close
-    ahead of it, and wait for the ego if the gap grows beyond max_gap (so the experiment does not
-    lose its target for good). None of this is visible to the ego's perception or tracking.
-    """
 
     def __init__(self, speed_kmh=30.0, speed_amplitude_kmh=6.0, speed_period=20.0,
                  max_gap=20.0, wait_gap=28.0, **kw):
@@ -489,7 +435,6 @@ class ScriptedLeadDriver(WaypointFollowerAgent):
         self._init_lights(env.world)
 
     def _blocked(self, t):
-        """Another vehicle less than 8 m ahead within 1.5 m of the lead's path."""
         yaw = math.radians(t.rotation.yaw)
         f = np.array([math.cos(yaw), math.sin(yaw)])
         for a in self.env.world.get_actors().filter("vehicle.*"):
@@ -530,35 +475,6 @@ class ScriptedLeadDriver(WaypointFollowerAgent):
 
 @register_agent("lidar_tracking")
 class LidarTrackingAgent(SafeWaypointAgent):
-    """
-    Methodology steps 1-2 (LiDAR perception + Kalman filter) in the loop, with the baseline
-    (waypoint follower + safety layer, see SafeWaypointAgent) driving. This is the passive
-    baseline for the experiments. The safety layer runs its own detector (any vehicle size) and
-    logs its decisions to safety.csv (with evaluation-only ground-truth gaps and collisions).
-
-    - Optionally spawns a lead vehicle ahead of the ego on the ego's own planned route and drives
-      it along that route (ScriptedLeadDriver: varying speed, red lights, waits for the ego),
-      so there is something to track through junctions and turns.
-    - Each tick: LiDAR sweep -> av.perception.LidarTargetPerception -> target measurement z: world
-      (x, y) of the target's reference point (default: centre of its rear face).
-    - av.tracking estimates the target's position, velocity and covariance (CTRV EKF by default,
-      tracker.model: cv for the constant-velocity KF); its prediction also gates association.
-    - Logs measurement and estimate vs. CARLA ground truth to <log_dir>/<timestamp>/perception.csv
-      (evaluation only: ground truth never reaches perception, tracking or control).
-    - self.measurement / self.estimate hold the latest Measurement / TrackEstimate for a controller.
-    - Set display.sensor to the LiDAR to see detections (yellow), the measurement (green), the
-      estimate with its 2-sigma position uncertainty (cyan) and the true target (red).
-    - shadow_trackers: optional list of further tracker configs (e.g. [{model: cv}]). Each runs
-      its own degradation + association + filter on the same LiDAR sweeps and logs to
-      perception_<name or model>.csv, so configurations are compared in one identical scenario.
-      An entry may also carry `perception` (merged over the main perception params, e.g.
-      {degradation: {level: high}}) and `name`. Only the main pipeline drives the HUD and
-      self.estimate.
-    - pose_noise: optional {position_std: 0.3, heading_std_deg: 1.0, tau: 5.0} ego localization
-      error (av/localization.py). The target pipelines and the active controller then use an
-      estimated ego pose and the tracker's R includes the resulting error; map lookups, the
-      safety layer and the evaluation keep the true pose.
-    """
 
     def __init__(self, perception=None, tracker=None, lead_vehicle=None, on_road_only=True,
                  log_dir="runs", log=True, route_length=1500, shadow_trackers=None, pose_noise=None,
@@ -600,14 +516,13 @@ class LidarTrackingAgent(SafeWaypointAgent):
             label = tp.pop("name", None)
             perception_params = _deep_merge(self.perception_params, tp.pop("perception", None) or {})
             weather_sensor = getattr(getattr(env, "weather", None), "sensor", None)
-            if weather_sensor:      # the environment degrades every pipeline's LiDAR the same way
+            if weather_sensor:      # Same degradation for every pipeline
                 perception_params = _deep_merge(perception_params, {"degradation": {"weather": dict(weather_sensor)}})
             perception = LidarTargetPerception.from_params(
                 perception_params, mount_height=mount.get("z", 0.0), seed=env.cfg.get("seed"))
             tp.pop("init_velocity", None)
             tp.setdefault("model", "ctrv")
-            # the filter must know about injected noise (none at the default level) and about
-            # the ego pose error (none unless pose_noise is set)
+            # Tell the filter about injected noise and pose error
             if self.pose_noise is not None:
                 deg, pose = perception.degradation, self.pose_noise
                 tp.setdefault("extra_cov", lambda z, sxy, d=deg, p=pose: d.covariance(z, sxy) + p.covariance(z, sxy))
@@ -638,7 +553,7 @@ class LidarTrackingAgent(SafeWaypointAgent):
         self.step_count = 0
         self.bev_marks = []
 
-        # Plan a long route now so a lead vehicle can be sent along the same road.
+        # Plan a long route so the lead can follow the same road
         self._extend_route(n=self.route_length)
         self.lead_driver = None
         self.lead = self._spawn_lead() if self.lead_cfg.get("enabled") else None
@@ -660,8 +575,7 @@ class LidarTrackingAgent(SafeWaypointAgent):
             lead = world.try_spawn_actor(bp, tf)
             if lead is None:
                 continue
-            # Scripted along the ego's own route. (The Traffic Manager's set_path was tried first
-            # and ignored: in Town03's roundabout the lead took a different exit than the ego.)
+            # Script the lead along the ego's route (TM set_path was unreliable)
             self.lead_driver = ScriptedLeadDriver(
                 speed_kmh=float(cfg.get("speed_kmh") or self.target_speed * 3.6),
                 speed_amplitude_kmh=float(cfg.get("speed_amplitude_kmh", 6.0)),
@@ -683,13 +597,11 @@ class LidarTrackingAgent(SafeWaypointAgent):
         return self.map.get_waypoint(loc, project_to_road=False, lane_type=carla.LaneType.Driving) is not None
 
     def _lane_heading(self, xy):
-        """Driving direction of the lane at a world point (HD map), rad, or None off-road."""
         loc = carla.Location(x=float(xy[0]), y=float(xy[1]), z=self.vehicle.get_location().z)
         wp = self.map.get_waypoint(loc, project_to_road=False, lane_type=carla.LaneType.Driving)
         return None if wp is None else math.radians(wp.transform.rotation.yaw)
 
     def _nearest_vehicle(self, xy, sensor_xy):
-        """Evaluation only: which actor did perception lock on to?"""
         best, best_d = None, 3.0
         for a in self.env.world.get_actors().filter("vehicle.*"):
             if a.id == self.vehicle.id:
@@ -701,11 +613,10 @@ class LidarTrackingAgent(SafeWaypointAgent):
         return best
 
     def _pipeline_track(self, pipe, pts, M, t, obs, verbose):
-        """Association + filter for one pipeline. Returns (Measurement, TrackEstimate)."""
         pred, pred_cov = pipe.tracker.predicted_position_cov(t)
         m = pipe.perception.step(pts, M, t, predicted_world=pred, predicted_cov=pred_cov,
                                  detection_filter=self._on_road if self.on_road_only else None)
-        # Kalman filter: restart on a new target, drop the track when perception gives up.
+        # Restart the filter on a new target; drop it when perception gives up
         if m.new_target or not m.acquired:
             pipe.tracker.reset()
         v0 = np.array(obs["ego"]["velocity"][:2]) if self.init_velocity == "ego" else None
@@ -723,8 +634,6 @@ class LidarTrackingAgent(SafeWaypointAgent):
         return m, est
 
     def _lead_ground_truth(self, pts, M):
-        """Evaluation only: where the lead really is and whether the LiDAR can see it, so lost
-        ticks can be attributed (out of range / outside the FOV / occluded / missed)."""
         out = {"lead_alive": 0}
         if self.lead is None or not self.lead.is_alive:
             return out
@@ -751,7 +660,7 @@ class LidarTrackingAgent(SafeWaypointAgent):
             inside = np.all(np.abs(loc) <= e, axis=1) & (loc[:, 2] > 0.2 - bb.extent.z)   # not the road
             n_pts = int(np.sum(inside))
         out["lead_points"] = n_pts
-        # another vehicle's box across the line of sight (sensor -> lead centre)
+        # Another vehicle's box across the line of sight to the lead
         occluder = 0
         u = los / max(rng, 1e-6)
         samples = s[None] + np.outer(np.arange(1.0, max(rng - 2.5, 1.0), 0.5), u)
@@ -789,10 +698,10 @@ class LidarTrackingAgent(SafeWaypointAgent):
         pts = obs["sensors"].get(self.lidar_sensor)
         M = self._sensor_to_world(obs)
         t = obs["timestamp"]
-        # the target pipeline places detections with the estimated ego pose (exact by default)
+        # Place detections with the estimated ego pose
         M_est = self.pose_noise.perturb(M, t) if self.pose_noise is not None else M
         self._M_est = M_est
-        # 1. perception + tracking (independent of this tick's control)
+        # 1. Perception and tracking
         for i, pipe in enumerate(self.pipelines):
             self._pipeline_track(pipe, pts, M_est, t, obs, verbose=(i == 0))
         main = self.pipelines[0]
@@ -874,24 +783,6 @@ class LidarTrackingAgent(SafeWaypointAgent):
 
 @register_agent("lidar_active")
 class LidarActiveAgent(LidarTrackingAgent):
-    """
-    Methodology step 3: the proposed agent. Identical to lidar_tracking (same perception,
-    tracker, safety layer, traffic lights, lead vehicle and logs) except for the cruise speed,
-    which av.control.ActivePerceptionController chooses each tick to keep the target's predicted
-    tracking uncertainty low, trading it against progress and comfort. The traffic-light limit
-    and the safety layer still cap the chosen speed, exactly as for the baseline.
-
-    controller:  ActivePerceptionController params (horizon, dt, meas_per_step, accels, w_speed,
-                 w_accel, command_lead, detect_r50, detect_width, detect_pmax) plus
-                 max_speed_kmh   cap for the planned speed (default 1.25 x target_speed_kmh,
-                                 never above the road's speed limit)
-                 max_stale       s without a measurement after which the track is not trusted
-                                 for planning (default 1.0)
-                 reacquire       {enabled: true, timeout: 10, gap_ref: 15, gain: 0.5}: after the
-                                 target is lost, chase its dead-reckoned position for up to
-                                 `timeout` s (av.control.Reacquisition) before cruising
-                 enabled         false = log the plan but drive the cruise speed (debugging)
-    """
 
     def __init__(self, controller=None, **kwargs):
         super().__init__(**kwargs)
@@ -908,7 +799,7 @@ class LidarActiveAgent(LidarTrackingAgent):
 
     def setup(self, env):
         super().setup(env)
-        # range (sensor to the target's reference point, its rear face) -> bumper gap
+        # Sensor-to-rear-face range -> bumper gap
         front_from_sensor = self.safety.front_offset - float(self.mount_matrix[0, 3])
         params = dict(self.ctrl_params)
         accels = np.asarray(params.pop("accels", np.linspace(-3.0, 2.0, 11)), dtype=float)
@@ -929,11 +820,11 @@ class LidarActiveAgent(LidarTrackingAgent):
         est = self.estimate
         t = obs["timestamp"]
         self.plan, self.ctrl_log = None, {"ctrl_mode": "cruise", "ctrl_v_cmd": self.target_speed}
-        # the track lives in the frame of the estimated ego pose: plan from there too
+        # Plan in the estimated-pose frame, like the track
         M = self._M_est if getattr(self, "_M_est", None) is not None else self._sensor_to_world(obs)
         sensor_xy = M[:2, 3]
         if est is None or est.time_since_update > self.max_stale:
-            # target lost: chase where it should be for a while, then cruise
+            # Target lost: chase its predicted position, then cruise
             v = self.reacquisition.step(t, obs["ego"]["speed"], self._v_max()) if self.reacquire_enabled else None
             if v is None:
                 return self.target_speed

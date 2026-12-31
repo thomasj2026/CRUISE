@@ -8,24 +8,21 @@ CHI2_2DOF = {0.95: 5.991, 0.99: 9.210, 0.999: 13.816}
 
 
 def wrap_angle(a):
-    """Wrap to (-pi, pi]."""
     return math.atan2(math.sin(a), math.cos(a))
 
 
 @dataclass
 class TrackEstimate:
-    """Filter output for one tick. x / P are always in [px, py, vx, vy] form, whatever the model,
-    so downstream code (controller, logger) does not depend on the filter used."""
     t: float
     x: np.ndarray                    # (4,) [px, py, vx, vy], world frame
     P: np.ndarray                    # (4, 4) covariance of x
     updated: bool                    # a measurement was used this tick
     rejected: bool = False           # a measurement arrived but failed the gate
-    nis: Optional[float] = None      # normalized innovation squared of the measurement (2 dof)
+    nis: Optional[float] = None      # NIS of the measurement (2 dof)
     time_since_update: float = 0.0   # s
     initialized: bool = False        # the track was (re)started this tick
     model: str = "cv"
-    state: Optional[np.ndarray] = None       # the filter's native state (CTRV: [px, py, v, psi, omega])
+    state: Optional[np.ndarray] = None       # Native state (CTRV: [px, py, v, psi, omega])
     state_cov: Optional[np.ndarray] = None   # its covariance
 
     @property
@@ -58,27 +55,18 @@ class TrackEstimate:
 
     @property
     def heading(self):
-        """Course over ground, rad."""
         return float(self.state[3]) if self.model == "ctrv" else float(math.atan2(self.x[3], self.x[2]))
 
     @property
     def yaw_rate(self):
-        """Turn rate, rad/s (None for the CV model, which has none)."""
         return float(self.state[4]) if self.model == "ctrv" else None
 
 
 class _TrackerBase:
-    """Measurement model, gating and the step() logic shared by both filters.
-
-    Subclasses define: n (state size), model, _init_state(z, R, velocity, heading),
-    _predict_state(x, P, dt) -> (x, P), _normalize(), _as_cv() -> (x4, P4).
-    """
     n = 4
     model = "base"
 
-    # Measurement-noise defaults: fitted (scripts/characterize_perception.py --fit-noise) to
-    # rear-face errors of an Audi A2 lead in Town03, 32-channel LiDAR at 2.5 m, 4-28 m range
-    # (6.7k measurements). Refit for a different sensor, mounting or target vehicle.
+    # Noise defaults fitted to CARLA data (characterize_perception.py --fit-noise)
     def __init__(self, sigma_radial=0.02, sigma_bearing=0.0, extra_position_std=0.0, R=None,
                  gate_prob=0.999, max_rejections=5, min_range=1.0, sigma_tangential=0.22,
                  radial_growth=0.04, radial_power=2.5, tangential_growth=0.14, tangential_power=2.0,
@@ -89,7 +77,7 @@ class _TrackerBase:
         self.radial_growth, self.radial_power = float(radial_growth), float(radial_power)
         self.tangential_growth, self.tangential_power = float(tangential_growth), float(tangential_power)
         self.extra_position_std = float(extra_position_std)
-        self.extra_cov = extra_cov       # optional callable (z, sensor_xy) -> 2x2, e.g. injected noise
+        self.extra_cov = extra_cov       # Optional (z, sensor_xy) -> 2x2 extra noise
         self.R_fixed = None if R is None else np.asarray(R, dtype=float).reshape(2, 2)
         self.gate = None if gate_prob is None else CHI2_2DOF[gate_prob]
         self.max_rejections = int(max_rejections)
@@ -110,12 +98,6 @@ class _TrackerBase:
         return self.x is not None
 
     def measurement_std(self, rng):
-        """(radial, tangential) measurement std, m, at range rng:
-            radial     = sqrt(sigma_radial^2 + (radial_growth * (r/10)^radial_power)^2)
-            tangential = sqrt(sigma_tangential^2 + (r * sigma_bearing)^2
-                              + (tangential_growth * (r/10)^tangential_power)^2)
-        The growth terms model a LiDAR whose rings spread apart with range: fewer points on the
-        target, so the face is located less precisely (fit them with characterize_perception.py)."""
         q = rng / 10.0
         sr = math.sqrt(self.sigma_radial ** 2 + (self.radial_growth * q ** self.radial_power) ** 2)
         st = math.sqrt(self.sigma_tangential ** 2 + (rng * self.sigma_bearing) ** 2
@@ -123,7 +105,6 @@ class _TrackerBase:
         return sr, st
 
     def R_for(self, z, sensor_xy):
-        """Measurement covariance for a world-frame measurement z seen from sensor_xy."""
         extra = self.extra_position_std ** 2 * np.eye(2)
         if self.extra_cov is not None:
             extra = extra + np.asarray(self.extra_cov(z, sensor_xy), dtype=float)
@@ -136,17 +117,13 @@ class _TrackerBase:
         sr, st = self.measurement_std(rng)
         return rot @ np.diag([sr ** 2, st ** 2]) @ rot.T + extra
 
-    # ------------------------------------------------------------------
     def initialize(self, z, t, sensor_xy, velocity=None, heading=None):
-        """Start a track at measurement z. `velocity` is an optional prior mean (e.g. the ego's
-        velocity); `heading` an optional course prior, rad (e.g. the lane direction)."""
         self.x, self.P = self._init_state(np.asarray(z, dtype=float), self.R_for(z, sensor_xy),
                                           velocity, heading)
         self.t = self.t_update = float(t)
         self.rejections = 0
 
     def predicted(self, t):
-        """(x, P) predicted to time t without changing the filter."""
         return self._predict_state(self.x, self.P, max(0.0, float(t) - self.t))
 
     def predict(self, t):
@@ -156,7 +133,6 @@ class _TrackerBase:
             self._normalize()
 
     def update(self, z, sensor_xy):
-        """Returns (accepted, nis)."""
         z = np.asarray(z, dtype=float)
         R = self.R_for(z, sensor_xy)
         H = self.H
@@ -174,10 +150,6 @@ class _TrackerBase:
         return True, nis
 
     def step(self, t, z=None, sensor_xy=None, velocity_prior=None, heading_prior=None):
-        """Advance to time t and use measurement z if there is one.
-
-        Returns a TrackEstimate, or None while there is no track (nothing measured yet).
-        """
         if not self.initialized:
             if z is None:
                 return None
@@ -199,19 +171,16 @@ class _TrackerBase:
         return self._estimate(t, updated=False, rejected=True, nis=nis)
 
     def predicted_position(self, t):
-        """Where the target is expected at time t (for association gating), or None."""
         if not self.initialized:
             return None
         return self.predicted(t)[0][:2]
 
     def predicted_position_cov(self, t):
-        """(position, its 2x2 covariance) predicted to time t, or (None, None)."""
         if not self.initialized:
             return None, None
         x, P = self.predicted(t)
         return x[:2].copy(), P[:2, :2].copy()
 
-    # ------------------------------------------------------------------
     def _normalize(self):
         pass
 
@@ -225,19 +194,8 @@ class _TrackerBase:
                              model=self.model, state=self.x.copy(), state_cov=self.P.copy())
 
 
-# ----------------------------------------------------------------------
 # Constant velocity (linear KF)
-# ----------------------------------------------------------------------
 class KalmanTracker(_TrackerBase):
-    """Constant-velocity Kalman filter. State [px, py, vx, vy].
-
-    accel_std           process noise intensity, m/s^(3/2): with no measurements the velocity
-                        uncertainty grows as accel_std * sqrt(T) (continuous white-noise
-                        acceleration, independent of the tick rate). Covers braking and
-                        cornering alike.
-    init_velocity_std   prior velocity std when a track starts, m/s
-    sigma_radial, sigma_bearing, extra_position_std, R, gate_prob, max_rejections: see module doc
-    """
     n = 4
     model = "cv"
 
@@ -253,9 +211,6 @@ class KalmanTracker(_TrackerBase):
         return F
 
     def Q(self, dt):
-        """Continuous white-noise acceleration, integrated over dt. (A per-tick 'discrete
-        acceleration' Q would shrink with the tick rate: at 20 Hz it lets the velocity drift only
-        accel_std * sqrt(dt * T), far too little for a car that brakes over a second or two.)"""
         q = self.accel_std ** 2
         a, b, c = dt ** 3 / 3.0, dt ** 2 / 2.0, dt
         return q * np.array([[a, 0, b, 0],
@@ -277,34 +232,8 @@ class KalmanTracker(_TrackerBase):
         return F @ x, F @ P @ F.T + self.Q(dt)
 
 
-# ----------------------------------------------------------------------
 # Constant turn rate and velocity (EKF)
-# ----------------------------------------------------------------------
 class CTRVTracker(_TrackerBase):
-    """Constant turn rate and velocity extended Kalman filter. State [px, py, v, psi, omega].
-
-    The reference point moves along an arc of radius v / omega at speed v; omega = 0 is a straight
-    line. Speed and turn rate change through white noise:
-      accel_std       longitudinal noise intensity, m/s^(3/2): unmeasured, the speed uncertainty
-                      grows as accel_std * sqrt(T) (braking / speeding up)
-      yaw_accel_std   turn-rate noise intensity, rad/s^(3/2): the turn-rate uncertainty grows as
-                      yaw_accel_std * sqrt(T) (entering / leaving a turn)
-    Defaults (2.0, 0.3) were tuned on real CARLA Town03 lead-vehicle logs and synthetic turns down
-    to 12 m radius: median NEES stays ~2.5-3.8 (ideal 3.4) including multi-second coasts.
-    Separating the two lets the filter follow turns without loosening its straight-line speed model.
-
-    Heading is not measured, only inferred from how positions move, so:
-      - a new track needs a course prior: `heading_prior`, else the direction of `velocity_prior`
-        (the agent passes the ego's velocity), else 0 with a wide init_heading_std;
-      - below low_speed (m/s) the course is unobservable, so the turn rate decays to 0 with time
-        constant omega_decay (s) instead of drifting (e.g. a car waiting at a red light);
-      - a negative speed estimate (target moving against the assumed course, e.g. oncoming) is
-        folded back into a positive speed with the course turned by 180 degrees.
-    Turns end, so while moving the turn rate also relaxes towards 0 with time constant omega_tau
-    (s); and it is clipped to what a car can do: |omega| <= max_lateral_accel / v and
-    <= max_yaw_rate. Without these, a turn-rate estimate that overshoots at the end of a sharp
-    turn makes the coasting prediction drive in circles.
-    """
     n = 5
     model = "ctrv"
     OMEGA_EPS = 1e-4
@@ -325,9 +254,8 @@ class CTRVTracker(_TrackerBase):
         self.max_yaw_rate = None if not max_yaw_rate else float(max_yaw_rate)
         super().__init__(**kwargs)
 
-    # --- model ----------------------------------------------------------
+    # Model
     def f(self, x, dt):
-        """Nonlinear motion: state after dt."""
         px, py, v, psi, w = x
         if abs(w) > self.OMEGA_EPS:
             psi1 = psi + w * dt
@@ -346,7 +274,6 @@ class CTRVTracker(_TrackerBase):
         return math.exp(-dt / self.omega_tau) if self.omega_tau else 1.0
 
     def omega_limit(self, v):
-        """Largest physically plausible |turn rate| at speed v, rad/s (None: unlimited)."""
         lim = []
         if self.max_lateral_accel:
             lim.append(self.max_lateral_accel / max(abs(v), self.low_speed))
@@ -355,7 +282,6 @@ class CTRVTracker(_TrackerBase):
         return min(lim) if lim else None
 
     def F(self, x, dt):
-        """Jacobian of f with respect to the state, evaluated at x."""
         _, _, v, psi, w = x
         F = np.eye(5)
         s, c = math.sin(psi), math.cos(psi)
@@ -380,9 +306,6 @@ class CTRVTracker(_TrackerBase):
         return F
 
     def Q(self, x, dt):
-        """Continuous white noise on the longitudinal acceleration (acting on v and, along the
-        course, on position) and on the yaw acceleration (acting on omega and psi), integrated
-        over dt, so the noise does not depend on the tick rate."""
         psi = x[3]
         u = np.array([math.cos(psi), math.sin(psi)])
         a, b, c = dt ** 3 / 3.0, dt ** 2 / 2.0, dt
@@ -392,13 +315,11 @@ class CTRVTracker(_TrackerBase):
         Q[:2, 2] = Q[2, :2] = qa * b * u
         Q[2, 2] = qa * c
         Q[3:, 3:] = qw * np.array([[a, b], [b, c]])
-        # Small isotropic position random walk (m/sqrt(s)). The CTRV motion has no sideways
-        # freedom, so without it a stopped target's cross-track variance collapses towards zero
-        # while the real error is held up by slowly varying (correlated) measurement offsets.
+        # Small position random walk keeps cross-track variance from collapsing
         Q[:2, :2] += self.position_noise_std ** 2 * dt * np.eye(2)
         return Q
 
-    # --- filter hooks ---------------------------------------------------
+    # Filter hooks
     def _init_state(self, z, R, velocity, heading):
         v, psi = 0.0, 0.0
         heading_std = math.pi                     # nothing known
@@ -434,21 +355,10 @@ class CTRVTracker(_TrackerBase):
         if lim is not None and abs(self.x[4]) > lim:
             self.x[4] = math.copysign(lim, self.x[4])
 
-    # Fixed standard-normal samples (antithetic pairs) for converting the state distribution to
-    # [px, py, vx, vy]: deterministic, cheap, and exact in the limit.
+    # Fixed antithetic samples for state -> [px, py, vx, vy]
     _STD_SAMPLES = (lambda z: np.hstack([z, -z]))(np.random.default_rng(12345).standard_normal((5, 256)))
 
     def _as_cv(self):
-        """[px, py, vx, vy] and its covariance.
-
-        The velocity is the state's own v * (cos psi, sin psi), consistent with speed and heading.
-        Its covariance comes from pushing a fixed set of samples of the Gaussian state through
-        that nonlinear map and taking their spread around the reported value. A first-order
-        (Jacobian) conversion breaks down here: near zero speed d(vx, vy)/d(psi) = v * (...)
-        vanishes, and with an uncertain heading (e.g. after a long coast) the position, speed
-        and heading parts no longer combine into a consistent joint covariance, so errors that
-        are each within 1-2 sigma looked like 10^4-sigma events in NEES.
-        """
         L = self._sqrt_cov(self.P)
         S = self.x[:, None] + L @ self._STD_SAMPLES                       # (5, K)
         Y = np.vstack([S[0], S[1], S[2] * np.cos(S[3]), S[2] * np.sin(S[3])])
@@ -456,8 +366,7 @@ class CTRVTracker(_TrackerBase):
                        self.x[2] * math.cos(self.x[3]), self.x[2] * math.sin(self.x[3])])
         D = Y - x4[:, None]
         P4 = D @ D.T / D.shape[1]
-        # floor at (1 cm/s)^2 and (1 cm)^2: a stopped car with a well-known heading would
-        # otherwise claim ~0 sideways velocity uncertainty
+        # Variance floor for a stopped car
         w, V = np.linalg.eigh(0.5 * (P4 + P4.T))
         return x4, V @ np.diag(np.clip(w, 1e-4, None)) @ V.T
 
@@ -474,7 +383,6 @@ TRACKERS = {"cv": KalmanTracker, "ctrv": CTRVTracker}
 
 
 def make_tracker(params=None):
-    """Build a tracker from a config dict: {model: cv | ctrv, <constructor arguments>}."""
     params = dict(params or {})
     model = params.pop("model", "cv")
     if model not in TRACKERS:

@@ -12,9 +12,9 @@ from .tracking import wrap_angle as wrap
 FIELDS = [
     "step", "frame", "t", "ego_x", "ego_y", "ego_yaw_deg", "ego_speed", "ego_aeb", "ego_red_light",
     "target_is_lead",
-    # evaluation-only ground truth of the scripted lead vehicle (whatever is being tracked)
+    # Lead ground truth (evaluation only)
     "lead_alive", "lead_range", "lead_bearing_deg", "lead_in_fov", "lead_points", "lead_occluder",
-    # evaluation-only ego localization error (pose_noise condition)
+    # Ego pose error (evaluation only)
     "pose_err_x", "pose_err_y", "pose_err_yaw_deg",
     "target_id", "gt_ref", "gt_x", "gt_y", "gt_cx", "gt_cy", "gt_length", "gt_vx", "gt_vy", "gt_speed", "gt_sx", "gt_sy", "gt_range", "gt_bearing_deg",
     "status", "detected", "new_target",
@@ -32,19 +32,13 @@ FIELDS = [
 
 
 def actor_center(actor):
-    """World (x, y, z) of the centre of an actor's bounding box."""
     b = actor.bounding_box.location
-    # Transform.transform() modifies its argument in place, so pass a copy.
+    # transform() works in place: pass a copy
     c = actor.get_transform().transform(carla.Location(b.x, b.y, b.z))
     return np.array([c.x, c.y, c.z])
 
 
 def actor_reference(actor, reference, sensor_xy):
-    """Ground truth for the detector's reference point. Returns (world (x, y), name).
-
-    "rear": centre of the bounding-box end face nearest the sensor ("rear" for a car ahead driving
-    away, "front" for one facing the ego). Any other reference is compared with the box centre.
-    """
     c = actor_center(actor)[:2]
     if reference != "rear":
         return c, "center"
@@ -75,14 +69,6 @@ SAFETY_FIELDS = [
 
 
 class SafetyLogger:
-    """One row per tick: the safety layer's decision plus evaluation-only ground truth.
-
-    gt_nearest_dist  centre distance to the nearest other vehicle, m
-    gt_lead_*        the nearest vehicle ahead of the ego within 1.8 m of its heading line:
-                     bumper-to-bumper gap (m), closing speed (m/s, + = approaching) and
-                     time to collision gap / closing (s, only when closing)
-    collisions       collision events reported by the collision sensor(s) this tick
-    """
 
     def __init__(self, path, world, ego, sensors=None):
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -154,7 +140,7 @@ class SafetyLogger:
                 to_ego = lambda w: (float(w @ u), float(-w[0] * u[1] + w[1] * u[0]))   # (fwd, right)
                 (out["gt_nearest_fwd"], out["gt_nearest_right"]) = to_ego(rel)
                 (out["gt_nearest_vfwd"], out["gt_nearest_vright"]) = to_ego(vr)
-                # what the safety layer's object tracker believes about this vehicle (diagnostics)
+                # Safety tracker's estimate of this vehicle (diagnostics)
                 best = None
                 for tr in tracks:
                     d = float(np.linalg.norm(tr.position - c))
@@ -173,7 +159,6 @@ class SafetyLogger:
         return out
 
     def _conflict_truth(self, e, c):
-        """Ground truth of the actor (vehicle or walker) nearest the object yielded to."""
         yaw = math.radians(e["transform"].rotation.yaw)
         u = np.array([math.cos(yaw), math.sin(yaw)])
         best = None
@@ -207,19 +192,15 @@ class PerceptionLogger:
         self._w = csv.DictWriter(self._f, fieldnames=FIELDS)
         self._w.writeheader()
         self.rows = 0
-        self._prev_yaw = None     # (actor id, t, yaw rad) for a finite-difference yaw rate
+        self._prev_yaw = None     # (actor id, t, yaw) for finite-difference yaw rate
 
     def _yaw_rate(self, target, t, yaw):
-        """Ground-truth yaw rate (rad/s) by finite differences of the actor's yaw."""
         prev, self._prev_yaw = self._prev_yaw, (target.id, t, yaw)
         if prev is None or prev[0] != target.id or t <= prev[1]:
             return None
         return math.atan2(math.sin(yaw - prev[2]), math.cos(yaw - prev[2])) / (t - prev[1])
 
     def log(self, step, obs, meas, target, sensor_to_world, estimate=None, extra=None):
-        """target: the carla.Actor believed to be the tracked vehicle, or None.
-        estimate: the Kalman filter's TrackEstimate for this tick, or None.
-        extra: optional dict of additional FIELDS columns (e.g. target_is_lead)."""
         e = obs["ego"]
         row = {"step": step, "frame": obs["frame"], "t": round(obs["timestamp"], 4),
                "ego_x": e["x"], "ego_y": e["y"], "ego_yaw_deg": e["yaw"], "ego_speed": e["speed"],
@@ -257,8 +238,7 @@ class PerceptionLogger:
         tf = target.get_transform()
         yaw = math.radians(tf.rotation.yaw)
         w = self._yaw_rate(target, obs["timestamp"], yaw)
-        # Velocity of the reference point, not of the actor origin: in a turn the rear face also
-        # swings sideways, v_ref = v + omega x r (r = origin -> reference point; 2-D, z up, yaw x->y).
+        # Velocity of the reference point: v + omega x r
         r = gt - np.array([tf.location.x, tf.location.y])
         v_ref = np.array([v.x, v.y]) + (0.0 if w is None else w) * np.array([-r[1], r[0]])
         gt_s = transform_points(np.linalg.inv(sensor_to_world), gt)
@@ -273,7 +253,7 @@ class PerceptionLogger:
 
         if estimate is not None:
             e = estimate.x - np.array([gt[0], gt[1], v_ref[0], v_ref[1]])
-            # tiny jitter: the CTRV->[px,py,vx,vy] covariance is singular at zero speed
+            # Jitter: covariance is singular at zero speed
             P = estimate.P + 1e-9 * np.eye(4)
             row.update(kf_err_x=e[0], kf_err_y=e[1], kf_err_vx=e[2], kf_err_vy=e[3],
                        kf_nees=float(e @ np.linalg.solve(P, e)),
@@ -286,7 +266,7 @@ class PerceptionLogger:
 
         if meas.detected:
             err = meas.z - gt
-            # radial/tangential split in the sensor frame (radial = along the line of sight)
+            # Radial/tangential error in the sensor frame
             err_s = meas.z_sensor - gt_s
             ur = gt_s / max(rng, 1e-6)
             ut = np.array([-ur[1], ur[0]])

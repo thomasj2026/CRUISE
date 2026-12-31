@@ -20,7 +20,7 @@ the lead better than driving at a fixed cruise speed, without giving up safety.
   speed + effort + safe-gap cost. When the track is lost, a reacquisition mode closes the gap.
 - **Safety layer** (`av/safety.py`): LiDAR and HD-map speed limits along the route, such as
   following distance, yielding and traffic lights. It is shared by both agents.
-- **Conditions:** clear and fog (`av/weather.py`), affecting both the LiDAR and tyre grip. There
+- **Conditions:** clear and fog (`av/weather.py`), affecting both the LiDAR and tire grip. There
   is also an optional ego-pose error of 0.3 m / 1°, τ = 5 s (`av/localization.py`).
 - **Evaluation** (`av/evaluation.py`): ground truth is logged for scoring only and never fed
   back to the agents.

@@ -6,7 +6,6 @@ _PALETTE[0] = 0
 
 
 def sensor_to_image(data, sensor_type, lidar_range=50.0, bev_size=600):
-    """Turn sensor output into an (H, W, 3) uint8 image, or None if it can't be shown."""
     if data is None:
         return None
     if sensor_type == "rgb_camera":
@@ -41,11 +40,6 @@ class Display:
         self.screen = None
 
     def render(self, obs, control, info=None, stats=None, marks=None):
-        """Draw a frame. Returns False when the user wants to quit.
-
-        marks: optional [(x, y, (r, g, b), radius_px[, radius_m]), ...] in the LiDAR sensor frame,
-        drawn as circles on the LiDAR bird's-eye view; radius_m adds a circle of that radius in metres.
-        """
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 return False
