@@ -1,6 +1,3 @@
-"""
-Sensor layer
-"""
 import math
 import queue
 from dataclasses import dataclass

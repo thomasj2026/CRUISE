@@ -1,36 +1,3 @@
-"""
-Uncertainty-aware active perception controller (methodology step 3).
-
-Chooses the ego's speed so that the target vehicle stays where the LiDAR measures it well, while
-staying near the cruise speed and comfortable. The safety layer (av/safety.py) still has the
-last word: the commanded speed is capped by its limit downstream.
-
-Each tick, a short receding-horizon search:
-  1. Candidates: constant accelerations a in `accels` held for `horizon` s (speed clipped to
-     [0, v_max]).
-  2. For each candidate, predict the ego along its route (position and heading) and the target
-     with its estimated velocity, so the range r(t) and the bearing b(t) of the target in the
-     sensor frame over the horizon.
-  3. Propagate the expected tracking covariance with a constant-velocity Kalman surrogate:
-     prediction with the tracker's process noise, then the expected update for `meas_per_step`
-     measurements of noise R(r) (the tracker's own range-dependent model, incl. injected noise),
-     each arriving with probability p_d(r, b) (the FOV model: the LiDAR's range falloff times
-     the sensing limits, i.e. a limited field of view, maximum range, dropout and weather):
-         P <- P - p_d * P H' (H P H' + R)^-1 H P
-     With a limited FOV the target drops out of view in a turn, so candidates that keep it in
-     view (e.g. hanging back on a curve) score better.
-     This is the expected-information (modified Riccati) approximation: it needs no measurement
-     values, only where the ego will be.
-  4. Cost  J(a) = mean_t trace(P_pos(t))
-                  + w_speed * mean_t ((v(t) - v_ref) / v_ref)^2
-                  + w_accel * a^2
-                  + w_gap * mean_t max(v(t) - v_safe(r(t)), 0)^2
-     v_safe is the safety layer's following-distance speed for the predicted gap. The first term is the perception objective; the others keep progress and comfort.
-  5. Command the speed the best candidate reaches after `command_lead` s.
-
-Nothing here uses ground truth: the inputs are the tracker's estimate (x, P), its measurement
-model, the ego's own state and route, and a calibrated detection model p_d(r).
-"""
 import math
 from dataclasses import dataclass, field
 

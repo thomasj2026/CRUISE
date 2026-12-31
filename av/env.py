@@ -1,6 +1,3 @@
-"""
-CarlaEnv: owns the connection to the CARLA server and everything spawned in it.
-"""
 import math
 import random
 

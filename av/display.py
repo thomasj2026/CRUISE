@@ -1,4 +1,3 @@
-"""Simple pygame viewer: shows one sensor plus a text HUD. Close the window or press ESC to quit."""
 import numpy as np
 import pygame
 

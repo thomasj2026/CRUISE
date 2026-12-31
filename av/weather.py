@@ -1,31 +1,3 @@
-"""
-Weather conditions: one environmental setting that affects both the robot and its sensor.
-
-CARLA's weather is visual only: rain and fog change the camera image, not the LiDAR returns or
-the tyre grip. A condition here therefore sets three things together:
-
-  carla    the visual weather (a carla.WeatherParameters preset plus overrides), so camera views
-           and recordings match the condition
-  sensor   LiDAR effects, stacked on top of any noise level by SensorDegradation(weather=...):
-             - attenuation and backscatter (rain drops, fog droplets) shorten the range at which
-               a vehicle still returns enough points: a range falloff (detect_range50/width)
-             - scattered or lost returns: dropout_prob and extra position noise
-             - spray from other vehicles / dense patches: bursty outages (burst_rate/duration)
-  robot    tyre friction (scales every wheel's tire_friction, for the ego, the lead and the NPC
-           traffic, so the physics really brakes and corners worse) and decel_scale, which
-           scales the braking the ego plans with (safety layer, traffic lights, controller):
-           on a wet road it keeps longer gaps and starts braking earlier.
-
-Values are representative, not calibrated: wet asphalt grip is roughly 0.6-0.8 of dry, heavy
-rain and fog cut automotive LiDAR detection ranges by tens of percent to more than half
-(e.g. Heinzler et al., 2019; Kutila et al., 2018). They are the controlled variable of the
-experiment; any of them can be overridden in the config.
-
-Config (top-level `weather`):
-  weather: ClearNoon                       # a CARLA preset only: visual, no sensor/robot effects
-  weather: rain                            # a condition: clear | rain | heavy_rain | fog
-  weather: {condition: fog, friction: 0.8, sensor: {detect_range50: 12}, carla: {fog_density: 80}}
-"""
 from dataclasses import dataclass, field
 
 try:                      # optional, so the condition logic can be tested without CARLA

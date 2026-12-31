@@ -1,29 +1,3 @@
-"""
-Evaluation-only ground truth. Nothing here is fed back into perception, tracking or control.
-
-PerceptionLogger writes one CSV row per tick comparing the perception Measurement with the
-CARLA ground-truth state of the target vehicle. gt_x, gt_y is the ground truth of the detector's
-reference point (by default the centre of the end face nearest the sensor; gt_ref says whether
-that is the rear or front); gt_cx, gt_cy is the bounding-box centre. Analyse it with scripts/characterize_perception.py.
-
-status column (why the target was or wasn't measured this tick):
-  ok                 measured, and the measurement is within `match_radius` of the true target
-  wrong_target       measured, but the measurement is far from the true target
-  out_of_range       true target beyond the (simulated) sensor range
-  out_of_fov         true target outside the simulated field of view
-  outage             the detector found it, but a simulated burst outage removed every detection
-  dropout            the detector found it, but the simulated (range-dependent) dropout removed it
-  filtered           the detector found it, but the detection filter (e.g. on-road check) removed it
-  missed_association the detector found it and it survived degradation, but was not associated
-  not_detected       in range and FOV but no detection near it (occluded / too few points)
-  not_acquired       no target selected yet
-
-kf_* columns: the Kalman filter estimate, its covariance, and its error against ground truth.
-kf_nees is the normalized estimation error squared e' P^-1 e over [x, y, vx, vy]; for a
-consistent filter (P matches the real error) it averages 4 (kf_nees_pos: 2). The true velocity
-is that of the reference point (gt_ref_vx/vy), which in a turn differs from the actor's
-get_velocity() by omega x r; omega (gt_yaw_rate_dps) comes from finite differences of the yaw.
-"""
 import csv
 import math
 import os

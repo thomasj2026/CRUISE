@@ -1,6 +1,3 @@
-"""
-Autonomy layer.
-"""
 import math
 import os
 import random

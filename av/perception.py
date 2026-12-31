@@ -1,22 +1,3 @@
-"""
-LiDAR perception: point cloud -> vehicle detections -> one target measurement.
-
-Pipeline (one call to LidarTargetPerception.step per tick):
-  1. LidarVehicleDetector   ground/ego removal, BEV grid clustering, box fit, vehicle-size gating
-  2. SensorDegradation      optional limited FOV / range, detection dropout, extra position noise
-  3. TargetAssociator       acquire a target ahead of the ego, then gated nearest-neighbour association
-
-The output is a Measurement: `z` is the (x, y) position in the CARLA world frame of the target's
-reference point (by default the centre of its rear face, see LidarVehicleDetector.reference),
-or None when the target was not observed this tick (the tracker should then only predict).
-
-Pure numpy, no carla import, so it can be unit tested without a server.
-
-Frames:
-  sensor frame  CARLA LiDAR local frame: x forward, y right, z up, metres.
-  world frame   CARLA world frame. Pass the 4x4 sensor->world matrix, e.g.
-                np.array(ego_transform.get_matrix()) @ np.array(mount_transform.get_matrix()).
-"""
 import math
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional

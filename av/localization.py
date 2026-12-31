@@ -1,31 +1,3 @@
-"""
-Ego localization error (an experiment condition; default off).
-
-The simulation gives the ego its exact pose. A real car estimates it, e.g. with a GNSS/IMU/
-odometry filter, and that estimate is wrong by a slowly varying amount. Every LiDAR detection is
-placed in the world with the ego pose,
-    z_w = p_ego + Rot(psi_ego) z_s
-so an ego pose error (dp, dpsi) moves the target measurement by
-    dz = dp + dpsi * r * u_perp       (u_perp: unit vector across the line of sight)
-i.e. a position offset plus an error across the line of sight that grows with range r.
-
-PoseNoise models the pose error as first-order Gauss-Markov processes (stationary std sigma,
-correlation time tau): independently for x, y and heading,
-    e_k = a e_{k-1} + sqrt(1 - a^2) sigma w_k,   a = exp(-dt / tau),  w_k ~ N(0, 1)
-which is what a fused localization filter's error looks like: bounded, but correlated over
-seconds rather than white.
-
-perturb(M, t) returns the sensor-to-world matrix the target pipeline uses (estimated pose
-instead of true pose). covariance(z, sensor_xy) is the resulting measurement covariance,
-    R_pose = sigma_p^2 I + r^2 sigma_psi^2 u_perp u_perp^T
-which is added to the tracker's R, so the filter and the active planner (which plans with R)
-know about it. The filter treats it as white noise although it is correlated in time: an
-approximation, visible as a higher NEES.
-
-Only the target pipeline (perception, tracking, active control) sees the estimated pose. Map
-lookups (route, traffic lights, lane checks) and the safety layer keep the true pose, as if map
-matching were good: the experiment isolates the effect on target tracking.
-"""
 import math
 
 import numpy as np

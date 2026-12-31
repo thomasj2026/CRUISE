@@ -1,32 +1,3 @@
-"""
-State estimation for one target vehicle (methodology step 2).
-
-Two filters with the same interface (step / predicted_position / reset -> TrackEstimate):
-
-KalmanTracker   constant velocity (CV), linear Kalman filter.
-                state [px, py, vx, vy]; straight-line motion, turns are absorbed as process noise.
-CTRVTracker     constant turn rate and velocity (CTRV), extended Kalman filter.
-                state [px, py, v, psi, omega] (speed, course, turn rate); moves along arcs, so turns
-                are predicted instead of lagged. The motion model is nonlinear, so the covariance is
-                propagated with its Jacobian (the "extended" part); the measurement stays linear.
-
-Common to both:
-  World frame   CARLA world frame (x, y), metres, radians, m/s. psi is measured from +x towards +y
-                (the same sense as CARLA yaw). The position is the perception reference point, by
-                default the centre of the target's rear face.
-  Measurement   z = [px, py] from av.perception, or None when the target was missed: the filter
-                then only predicts and its covariance grows. z is linear in the state, but its
-                noise is shaped like LiDAR error: R = rot(los) diag(sigma_radial^2,
-                (range * sigma_bearing)^2) rot(los)^T, accurate along the line of sight and
-                coarser across it (angular beam spacing). Defaults sigma_radial 0.15 m,
-                sigma_bearing 0.025 rad are measured on real CARLA sweeps of a car ahead
-                (2-3x the error of an idealised box car).
-  Gating        chi-square test on the innovation; after max_rejections gated-out measurements in a
-                row the filter is assumed to have diverged and restarts at the measurement.
-
-make_tracker(params) builds either from a config dict ({model: cv | ctrv, ...}).
-Pure numpy, no carla import.
-"""
 import math
 from dataclasses import dataclass
 from typing import Optional

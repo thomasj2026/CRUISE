@@ -1,9 +1,3 @@
-"""
-python run.py                              # uses config.yaml
-python run.py --agent autopilot --town Town05
-python run.py --config my_experiment.yaml --no-display
-python run.py --config configs/tracking_town03.yaml --set agent.params.perception.degradation.level=high
-"""
 import argparse
 import random
 

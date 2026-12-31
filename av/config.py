@@ -1,4 +1,3 @@
-"""Load the YAML run configuration."""
 from pathlib import Path
 
 import yaml
